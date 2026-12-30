@@ -120,20 +120,44 @@ public interface IEmailService
 		IReadOnlyList<string> messageIds,
 		CancellationToken ct = default);
 
-	/// <summary>Create a DRAFT reply to <paramref name="messageId"/>, saved in Drafts.
-	/// <paramref name="replyAll"/> addresses all original recipients (else the sender only);
-	/// <paramref name="comment"/> is the reply text, prepended above the quoted original. Composing a draft is
-	/// ungated and does not send; sending it is the separate <see cref="SendDraftAsync"/>, governed by the
-	/// operator's send flag (off by default). Backend-specific: NotSupported on IMAP (no createReply action).
-	/// Returns the created draft.</summary>
-	Task<DraftResult> CreateReplyDraftAsync(
+	/// <summary>Create a draft, saved in Drafts — a NEW message, or a reply when
+	/// <paramref name="inReplyToMessageId"/> is supplied (then <paramref name="replyAll"/> chooses sender-only
+	/// vs all recipients, and the backend threads it and quotes the original; the draft's To/Cc/Bcc/Subject are
+	/// derived from the parent and the supplied ones are ignored, exactly as <see cref="ReplyAsync"/>). For a
+	/// new message, <paramref name="draft"/> supplies recipients, subject, body, and any attachments. Composing
+	/// a draft is ungated and does not send; sending it is the separate <see cref="SendDraftAsync"/>, governed
+	/// by the operator's send flag (off by default). Backend-specific: NotSupported on IMAP for now. Returns the
+	/// created draft.</summary>
+	Task<DraftResult> CreateDraftAsync(
 		string mailbox,
-		string messageId,
-		string? comment,
+		EmailDraft draft,
+		string? inReplyToMessageId = null,
 		bool replyAll = false,
 		CancellationToken ct = default);
 
-	/// <summary>Send an existing draft (from <see cref="CreateReplyDraftAsync"/> or the Drafts folder) by its
+	/// <summary>Read one draft's <b>editable</b> shape by id — recipients, subject, body + format, attachments
+	/// (with ids), and the reply linkage — the state a caller inspects before <see cref="EditDraftAsync"/>.
+	/// Returns null when no draft with that id exists in the mailbox. Backend-specific: NotSupported on IMAP for
+	/// now.</summary>
+	Task<DraftContent?> ReadDraftAsync(
+		string mailbox,
+		string draftId,
+		CancellationToken ct = default);
+
+	/// <summary>Edit an existing draft by id — recipients, subject, body, and attachments (add via
+	/// <see cref="DraftEdit.AddAttachments"/>, remove via <see cref="DraftEdit.RemoveAttachmentIds"/>). When
+	/// <see cref="DraftEdit.InReplyToMessageId"/> is supplied the edit VALIDATES that the draft still threads
+	/// onto that message before changing anything; a mismatch makes no change and returns
+	/// <see cref="DraftEditStatus.ConfirmationRequired"/> until the caller re-submits with
+	/// <see cref="DraftEdit.ConfirmReplyRetarget"/>. The edit never re-threads a draft in place. Backend-specific:
+	/// NotSupported on IMAP for now.</summary>
+	Task<DraftEditResult> EditDraftAsync(
+		string mailbox,
+		string draftId,
+		DraftEdit edit,
+		CancellationToken ct = default);
+
+	/// <summary>Send an existing draft (from <see cref="CreateDraftAsync"/> or the Drafts folder) by its
 	/// id — Graph <c>POST /messages/{id}/send</c>. The composition step is separate and ungated; whether an
 	/// agent may reach this at all is the operator's send flag, off by default (the tool layer enforces it).
 	/// Backend-specific: NotSupported on IMAP for now. Returns success plus, where exposed, the Message-ID.</summary>
@@ -149,6 +173,22 @@ public interface IEmailService
 	Task<SendResult> SendAsync(
 		string mailbox,
 		EmailDraft draft,
+		CancellationToken ct = default);
+
+	/// <summary>Compose and send a threaded <b>reply</b> to <paramref name="messageId"/> in one step — the
+	/// single-call peer of <see cref="SendAsync"/> for the common case (no draft to review). When
+	/// <paramref name="replyAll"/> is true it addresses every original recipient (sender + To + Cc, minus the
+	/// sending mailbox); the default replies to the sender only. Recipients and the <c>Re:</c> subject are
+	/// derived from the original — <paramref name="reply"/> supplies the body (and optional attachments) while
+	/// its To/Cc/Bcc/Subject are ignored. The reply threads correctly (<c>In-Reply-To</c>/<c>References</c>),
+	/// quotes the original, and keeps a Sent copy. Requires send permission, exactly like
+	/// <see cref="SendAsync"/>. The separate <see cref="CreateDraftAsync"/> + <see cref="SendDraftAsync"/>
+	/// remain for a compose-review-send workflow (Graph only).</summary>
+	Task<SendResult> ReplyAsync(
+		string mailbox,
+		string messageId,
+		EmailDraft reply,
+		bool replyAll = false,
 		CancellationToken ct = default);
 
 	/// <summary>List a message's attachments — metadata only (name, content type, size, inline flag, and the

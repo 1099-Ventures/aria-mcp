@@ -1,4 +1,5 @@
 using Ten99.Aria.Common.Attributes;
+using Ten99.Aria.Integration.Ado;
 
 /*
  Settings-only. The org LIST comes from the global registry file, not from here:

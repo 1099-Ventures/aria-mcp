@@ -143,6 +143,8 @@ Work items:
 - `wit_get_work_items_batch` — up to 200 ids, compact list.
 - `wit_create_work_item` — JSON-Patch create; returns ack `{id, rev, state, url}`.
 - `wit_update_work_item` — JSON-Patch update (only supplied fields); returns ack.
+- `wit_add_link` — add a link between two work items, including **dependencies** (create/update add a parent link only). `linkType` is `parent|child|related|successor|predecessor|duplicate|duplicate-of` (default `related`) or a full rel reference name; optional `comment`. Errors on a duplicate or self-link. Twin of `wit_remove_link`.
+- `wit_remove_link` — remove a link between two work items (same `linkType` vocabulary; default `parent`). Reparent recipe: `wit_remove_link(child, oldParent)` then `wit_update_work_item(child, parent: new)`.
 
 ### Lean responses
 

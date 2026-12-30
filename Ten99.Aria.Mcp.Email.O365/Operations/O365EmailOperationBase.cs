@@ -3,6 +3,7 @@ using Microsoft.Graph;
 using ModelContextProtocol.Protocol;
 using System.Text.Json;
 using Ten99.Aria.Common.Secrets;
+using Ten99.Aria.Integration.Graph;
 using Ten99.Aria.Integration.Graph.Email;
 using AriaGraphClientFactory = Ten99.Aria.Integration.Graph.GraphClientFactory;
 using Ten99.Aria.Mcp.Email.O365.Configuration;
@@ -58,7 +59,7 @@ namespace Ten99.Aria.Mcp.Email.O365.Operations
 				if (config is null)
 					throw new InvalidOperationException("O365:Auth configuration is missing.");
 				// Mode-aware credential requirements — the single source of truth (managed identity needs none).
-				O365GraphClientBuilder.ValidateConfig(config);
+				GraphClientBuilder.ValidateConfig(config);
 				if (string.IsNullOrEmpty(config.DefaultMailbox))
 					throw new InvalidOperationException("DefaultMailbox is required.");
 				return true;
@@ -90,11 +91,11 @@ namespace Ten99.Aria.Mcp.Email.O365.Operations
 
 		/// <summary>
 		/// Mode-aware service factory: interactive, service principal, or managed identity. Async because
-		/// the interactive first-run may prompt. Shares the wiring with the tool path via O365GraphClientBuilder.
+		/// the interactive first-run may prompt. Shares the wiring with the tool path via GraphClientBuilder.
 		/// </summary>
 		protected async Task<IEmailService> CreateEmailServiceAsync(O365EmailConfiguration config, CancellationToken ct = default)
 		{
-			var graphClient = await O365GraphClientBuilder.BuildAsync(config, config.DefaultMailbox ?? string.Empty, ct);
+			var graphClient = await GraphClientBuilder.BuildAsync(config, config.DefaultMailbox ?? string.Empty, ct);
 			return new GraphEmailService(graphClient);
 		}
 

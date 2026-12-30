@@ -30,6 +30,10 @@ namespace Ten99.Aria.Mcp.Codecks.Operations
 						new { creator = new string[] { "id", "name", "fullName" } },
 						new { deck = new string[] { "id", "title" } },
 						new { milestone = new string [] {"id", "name", "date" } } ,
+						// US 774: the attached vision board, if any. Returns the scalar board-UUID FK on the
+						// card plus a top-level visionBoard map {accountSeq, state}; the base injector stamps
+						// the /vision/N url onto that map. null when the card has no board.
+						new { visionBoard = new string[] { "accountSeq", "state" } },
 					}
 				}
 			};

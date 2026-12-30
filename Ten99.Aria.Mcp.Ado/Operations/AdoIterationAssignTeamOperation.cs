@@ -1,15 +1,12 @@
 using Microsoft.Extensions.Configuration;
 using ModelContextProtocol.Protocol;
-using System.Text.Json;
-using Ten99.Aria.Mcp.Ado.Models;
+using Ten99.Aria.Integration.Ado;
 
 namespace Ten99.Aria.Mcp.Ado.Operations;
 
 /// <summary>
-/// Adds an existing iteration to a team's backlog iterations:
-/// POST <c>{project}/{team}/_apis/work/teamsettings/iterations</c> with a <c>{id}</c> body, where
-/// <c>id</c> is the iteration's classification-node <c>identifier</c> (a GUID — see iteration_list).
-/// Returns a lean ack <c>{id, name, path, url}</c> for the team iteration.
+/// MCP shim over <see cref="AdoIterationClient.AssignTeamAsync"/>: adds an existing iteration to a team's
+/// backlog iterations. Returns a lean ack <c>{id, name, path, url}</c> for the team iteration.
 /// </summary>
 internal sealed class AdoIterationAssignTeamOperation : AdoOperationBase
 {
@@ -27,31 +24,11 @@ internal sealed class AdoIterationAssignTeamOperation : AdoOperationBase
 			if (string.IsNullOrWhiteSpace(identifier)) return Failure("iteration_assign_team", "identifier is required (the iteration's GUID identifier from iteration_list).", config);
 
 			AdoOrg org = ResolveOrg(config);
-
-			string body = JsonSerializer.Serialize(new { id = identifier }, JsonRequestOptions);
-			string path = $"{Uri.EscapeDataString(project)}/{Uri.EscapeDataString(team)}/_apis/work/teamsettings/iterations";
-
-			ApiResult result = await SendAsync(config, httpClient, HttpMethod.Post, path, org, body);
-
-			if (!result.Ok)
-				return ApiError("iteration_assign_team", result, config);
-
-			using JsonDocument doc = JsonDocument.Parse(result.Body);
-			JsonElement node = doc.RootElement;
-			return Json(new
-			{
-				id = Str(node, "id"),
-				name = Str(node, "name"),
-				path = Str(node, "path"),
-				url = Str(node, "url")
-			}, config);
+			AdoTeamIteration team_iteration = await IterationClient(config, httpClient)
+				.AssignTeamAsync(org, project, team, identifier);
+			return Json(IterationProjections.TeamAssignAck(team_iteration), config);
 		}
-		catch (Exception ex)
-		{
-			return Failure("iteration_assign_team", ex.Message, config);
-		}
+		catch (AdoApiException ex) { return ApiError("iteration_assign_team", ex, config); }
+		catch (Exception ex) { return Failure("iteration_assign_team", ex.Message, config); }
 	}
-
-	private static string? Str(JsonElement obj, string name)
-		=> obj.TryGetProperty(name, out JsonElement e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null;
 }

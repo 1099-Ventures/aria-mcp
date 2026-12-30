@@ -14,19 +14,23 @@ namespace Ten99.Aria.Mcp.Ado.Tools;
 public static class AdoPipelinesTool
 {
 	[McpServerTool(Name = "pipelines_build")]
-	[Description("Builds/runs of a project. action: list (filter definitions=csv ids, statusFilter, resultFilter, branchName, top, queryOrder) | get_status (buildId → status/result) | get_changes (buildId → commits + work items). Lean build projection.")]
+	[Description("Builds/runs of a project. action: list (filter definitions=csv ids, definitionName=case-insensitive name match, statusFilter, resultFilter, branchName, top, queryOrder) | get_status (buildId → status/result) | get_changes (buildId → commits + work items) | wait (buildId → block until the build completes or timeoutSeconds elapses, polling every pollSeconds; returns the final build, or a timedOut marker + current status to re-wait). Lean build projection. NOTE: wait holds the tool call open — run it in a sub-process so it does not block the interactive channel.")]
 	public static Task<CallToolResult> Build(
 		IConfiguration config, HttpClient httpClient,
-		[Description("list | get_status | get_changes")] string action,
+		[Description("list | get_status | get_changes | wait")] string action,
 		[Description("Project id or name.")] string project,
-		[Description("Build id. Required for get_status/get_changes.")] int? buildId = null,
-		[Description("Comma-separated build definition ids to filter (list).")] string? definitions = null,
+		[Description("Build id. Required for get_status/get_changes/wait.")] int? buildId = null,
+		[Description("Comma-separated build definition ids to filter (list). Takes precedence over definitionName.")] string? definitions = null,
 		[Description("Status filter (list): e.g. completed, inProgress, notStarted, cancelling.")] string? statusFilter = null,
 		[Description("Result filter (list): e.g. succeeded, failed, canceled, partiallySucceeded.")] string? resultFilter = null,
 		[Description("Branch filter (list), e.g. refs/heads/main.")] string? branchName = null,
 		[Description("Max results (default 20).")] int? top = null,
-		[Description("Order (list), e.g. finishTimeDescending.")] string? queryOrder = null)
-		=> new AdoBuildOperation().Execute(config, httpClient, action, project, buildId, definitions, statusFilter, resultFilter, branchName, top, queryOrder);
+		[Description("Order (list), e.g. finishTimeDescending.")] string? queryOrder = null,
+		[Description("Definition name to filter builds by (list); resolved to definition ids server-side (case-insensitive contains). Ignored when definitions is set.")] string? definitionName = null,
+		[Description("Poll interval in seconds for wait (default 10, 1-60).")] int? pollSeconds = null,
+		[Description("Max seconds to wait before returning (wait; default 120, capped at 300).")] int? timeoutSeconds = null,
+		CancellationToken ct = default)
+		=> new AdoBuildOperation().Execute(config, httpClient, action, project, buildId, definitions, statusFilter, resultFilter, branchName, top, queryOrder, definitionName, pollSeconds, timeoutSeconds, ct);
 
 	[McpServerTool(Name = "pipelines_build_log")]
 	[Description("A build's logs. action: list (available logs for a build) | get_content (text of a log by id, optional startLine/endLine).")]

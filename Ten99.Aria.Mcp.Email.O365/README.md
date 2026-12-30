@@ -46,19 +46,24 @@ Requires the .NET 10 SDK; the first run fetches the package from NuGet (`--yes` 
 - `email_edit_move` — move messages to a folder (batched); returns each message's **new id** + **fromFolderId** (the undo record)
 - `email_edit_read` — set read/unread on messages (batched, both directions)
 - `email_delete` — **soft-delete** messages → Deleted Items, 30-day recovery (batched). No hard-delete exists.
-- `email_send` — send a **new** outbound email (`to`/`cc`/`bcc`, `subject`, `body`, `bodyFormat`). Named alone so it's gated separately. Mechanism only — the caller owns whether/what to send; the operator can hard-disable with `O365:Auth:AllowSend=false`. Needs `Mail.Send`.
+- `email_draft_create` — compose a **draft** in Drafts: a **new** email (`to` required, `cc`/`bcc`/`subject`/`body`/`bodyFormat`), or a **reply** when `inReplyTo` (a messageId) is given (`replyAll` optional; Graph quotes + threads the original, and To/Cc/Bcc/Subject are derived from the parent). Same `attachmentPaths`/`inlineAttachments` + upload-session behaviour as `email_send`. **Ungated** (composing isn't sending): review, then `email_send_draft`.
+- `email_draft_read` — read a draft's **editable** shape by `draftId`: to/cc/bcc, subject, body + bodyFormat, attachments **with their ids**, and the reply linkage (`isReply`, conversationId, the parent it replies to). Returns `{found:false}` when the id isn't a draft/message. The state you inspect before editing.
+- `email_draft_edit` — edit a draft by `draftId`; supply only what changes (`to`/`cc`/`bcc` replace that line, `subject`, `body`+`bodyFormat`). Add attachments via `attachmentPaths`/`inlineAttachments`; remove via `removeAttachmentIds` (comma/semicolon-separated ids from `email_draft_read`). **Reply validation:** pass `inReplyTo` to assert the message the draft replies to; on a mismatch nothing changes and it returns `status:"confirmationRequired"` with current vs requested target — re-call with `confirmReplyRetarget=true` to edit anyway, or omit `inReplyTo` to skip the check. Never re-threads in place. Ungated.
+- `email_send` — send a **new** outbound email (`to`/`cc`/`bcc`, `subject`, `body`, `bodyFormat`). Named alone so it's gated separately. Mechanism only — the caller owns whether/what to send; the operator can hard-disable with `O365:Auth:AllowSend=false`. Needs `Mail.Send`. Attach files two ways (combinable): `attachmentPaths` (comma/semicolon-separated local file paths, read from disk — the inverse of `email_read_attachment`'s `saveToDirectory`) and `inlineAttachments` (a JSON array `[{name, contentType?, contentBase64}]` for in-context bytes). Small sends go via one-shot `sendMail`; larger ones (total > ~3 MB) via a draft + chunked upload session, so files well past the ~4 MB `sendMail` ceiling send fine. Capped by `O365:Auth:MaxOutboundAttachmentBytes` (default 150 MB, Graph's per-message maximum) and rejected over the cap before the Graph call. The large-file path always keeps a Sent-Items copy (`saveToSentItems:false` can't be honoured there).
+- `email_send_reply` — send a **threaded reply** to a message in one step. `messageId` (from a list/body tool) + `body`; `replyAll` (default false) addresses all original recipients (sender + To + Cc, minus your own mailbox) rather than the sender only. Recipients and the `Re:` subject are derived from the original; Graph sets the threading headers (`In-Reply-To`/`References`) and quotes the original, and a Sent copy is kept. Same `AllowSend` gate and the same `attachmentPaths`/`inlineAttachments` + upload-session + cap behaviour as `email_send`. For a compose-review-then-send workflow use `email_draft_create` + `email_send_draft` instead.
 
 Write tools are **batched**: `messageIds` is comma-separated and the result is a per-item `{success, error}` envelope (`{count, succeeded, failed, results}`), so a partial failure reports which ids failed rather than all-or-nothing.
 
 ## Tool naming & grouped permissions
 Tools are class-segmented so a client can grant by group (Claude Code globs after `mcp__<server>__`):
-- **`email_read_*`** — reads (no side effects) · **`email_edit_*`** — mutations · **`email_delete`** — destructive (soft-delete only), named alone so it's gated separately · **`email_send`** — outbound send, named alone (also killable via `O365:Auth:AllowSend=false`) · `email_health` — diagnostic.
+- **`email_read_*`** — reads (no side effects) · **`email_edit_*`** — mutations · **`email_draft_*`** — compose/stage drafts (create, read, edit); mutates the mailbox but never sends, so it's grantable without granting send · **`email_delete`** — destructive (soft-delete only), named alone so it's gated separately · **`email_send*`** — outbound send (`email_send`, `email_send_reply`, `email_send_draft`), gated as a group (also killable via `O365:Auth:AllowSend=false`) · `email_health` — diagnostic.
 
 ```
 allow  mcp__email-o365__email_read_*     # all reads
 allow  mcp__email-o365__email_edit_*     # all safe writes
+allow  mcp__email-o365__email_draft_*    # compose/stage drafts (not sending)
 ask    mcp__email-o365__email_delete     # gate the destructive one
-ask    mcp__email-o365__email_send       # gate outbound send
+ask    mcp__email-o365__email_send*      # gate outbound send (send, reply, draft)
 ```
 
 ## Vocabulary-agnostic

@@ -15,16 +15,26 @@ namespace Ten99.Aria.Mcp.Codecks.Tools;
 public static class CodecksCommentTool
 {
 	[McpServerTool(Name = "comment_list")]
-	[Description("List a card's comments. REQUIRED: cardId. Returns {count, comments:[{entryId, content, createdAt, lastChangedAt, resolvableId, author}]} plus a 'resolvable' map of thread state (id, context, isClosed) — correlate a comment to its thread via resolvableId.")]
-	public static Task<CallToolResult> ListComments(IConfiguration config, HttpClient httpClient, string cardId)
-		=> new CodecksListCommentsOperation(CodecksRateLimit.Limiter, ref CodecksRateLimit.LastReset)
-			.Execute(config, httpClient, cardId);
+	[Description("List a card's comments. REQUIRED: cardId (card UUID, the card number, or the UI code like $1i1). Returns {count, comments:[{entryId, content, createdAt, lastChangedAt, resolvableId, author}]} plus a 'resolvable' map of thread state (id, context, isClosed) — correlate a comment to its thread via resolvableId.")]
+	public static async Task<CallToolResult> ListComments(IConfiguration config, HttpClient httpClient, string cardId)
+	{
+		(string? id, CallToolResult? error) = await CodecksCardResolver.ResolveAsync(config, httpClient, cardId);
+		if (error is not null)
+			return error;
+		return await new CodecksListCommentsOperation(CodecksRateLimit.Limiter, ref CodecksRateLimit.LastReset)
+			.Execute(config, httpClient, id!);
+	}
 
 	[McpServerTool(Name = "comment_add")]
-	[Description("Add a comment to a card. REQUIRED: cardId, content (markdown; mention a user with @[userId:<id>]). Creates a new comment thread. Requires a producer-tier (or higher) token.")]
-	public static Task<CallToolResult> AddComment(IConfiguration config, HttpClient httpClient, string cardId, string content)
-		=> new CodecksAddCommentOperation(CodecksRateLimit.Limiter, ref CodecksRateLimit.LastReset)
-			.Execute(config, httpClient, new CodecksAddCommentRequest { CardId = cardId, Content = content });
+	[Description("Add a comment to a card. REQUIRED: cardId (card UUID, the card number, or the UI code like $1i1), content (markdown; mention a user with @[userId:<id>]). When referencing another card in content, write its displayId as $2vk (1446) with no backticks so Codecks links it; never write $ before a raw accountSeq ($1446) or a # ref. Creates a new comment thread. Requires a producer-tier (or higher) token.")]
+	public static async Task<CallToolResult> AddComment(IConfiguration config, HttpClient httpClient, string cardId, string content)
+	{
+		(string? id, CallToolResult? error) = await CodecksCardResolver.ResolveAsync(config, httpClient, cardId);
+		if (error is not null)
+			return error;
+		return await new CodecksAddCommentOperation(CodecksRateLimit.Limiter, ref CodecksRateLimit.LastReset)
+			.Execute(config, httpClient, new CodecksAddCommentRequest { CardId = id!, Content = content });
+	}
 
 	[McpServerTool(Name = "comment_edit")]
 	[Description("Edit a comment. REQUIRED: entryId (the comment entry id from comment_list), content (new body). Requires a producer-tier (or higher) token.")]

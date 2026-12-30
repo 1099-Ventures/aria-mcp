@@ -2,7 +2,6 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <UserSecretsId>27d76199-8734-4e4b-979d-4c8503f3dc24</UserSecretsId>
@@ -25,14 +24,16 @@
 
   <ItemGroup>
     <PackageReference Include="Azure.Identity" Version="1.21.0" />
-    <PackageReference Include="Microsoft.Extensions.Configuration.UserSecrets" Version="10.0.12" />
-    <PackageReference Include="ModelContextProtocol" Version="2.2.0" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.UserSecrets" Version="11.0.1" />
+    <PackageReference Include="ModelContextProtocol" Version="2.4.1" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Ten99.Aria.Common\Ten99.Aria.Common.csproj" />
     <ProjectReference Include="..\Ten99.Aria.Identity.EntraId\Ten99.Aria.Identity.EntraId.csproj" />
     <ProjectReference Include="..\Ten99.Aria.Hosting.Mcp.Core\Ten99.Aria.Hosting.Mcp.Core.csproj" />
+    <ProjectReference Include="..\Ten99.Aria.Integration.Ado\Ten99.Aria.Integration.Ado.csproj" />
+    <ProjectReference Include="..\Ten99.Aria.Integration.Ado.UserAuth\Ten99.Aria.Integration.Ado.UserAuth.csproj" />
   </ItemGroup>
 
   <ItemGroup>

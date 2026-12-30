@@ -64,6 +64,13 @@ namespace Ten99.Aria.Mcp.Email.Imap.Configuration
 		/// prefer <c>saveToDirectory</c> for big files. Set via <c>Imap__Auth__MaxInlineAttachmentBytes</c>.</summary>
 		public long MaxInlineAttachmentBytes { get; set; } = 30L * 1024 * 1024;
 
+		/// <summary>Max total attachment size (bytes) <c>email_send</c> will attach in one message — the sum of
+		/// all attachments is checked before the SMTP submit and rejected with a clear message above this, so a
+		/// too-large send fails fast rather than at the server. Default 30 MB (a common SMTP ceiling; the real
+		/// limit is the submission server's own max message size). Set via
+		/// <c>Imap__Auth__MaxOutboundAttachmentBytes</c>.</summary>
+		public long MaxOutboundAttachmentBytes { get; set; } = 30L * 1024 * 1024;
+
 		// --- SMTP submission (the send half). Runtime keys live under Imap:Smtp; these typed properties
 		//     back the user-secrets convenience path. ---
 

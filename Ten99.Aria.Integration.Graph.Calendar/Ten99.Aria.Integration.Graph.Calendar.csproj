@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Ten99.Aria.Integration.Graph.Calendar</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Ten99.Aria.Integration.Graph\Ten99.Aria.Integration.Graph.csproj" />
+  </ItemGroup>
+
+</Project>

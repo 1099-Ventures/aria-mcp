@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text;
 using System.Text.RegularExpressions;
 using MailKit;
 using MailKit.Net.Imap;
@@ -7,6 +8,8 @@ using MimeKit;
 using Ten99.Aria.Integration.Graph.Email;
 using Ten99.Aria.Mcp.Email.Imap.Configuration;
 using Ten99.Aria.Mcp.Email.Imap.Imap;
+// MailKit 5 added MailKit.SendResult, which collides with our contract type under `using MailKit;`.
+using SendResult = Ten99.Aria.Integration.Graph.Email.SendResult;
 
 namespace Ten99.Aria.Mcp.Email.Imap;
 
@@ -82,7 +85,7 @@ public sealed class ImapEmailService(ImapEmailConfiguration config) : IEmailServ
 
 			var search = BuildSearchQuery(query);
 			IList<UniqueId> uids;
-			if (client.Capabilities.HasFlag(ImapCapabilities.Sort))
+			if (client.Capabilities.Contains(ImapCapability.Sort))
 			{
 				var orderBy = ascending ? OrderBy.Date : OrderBy.ReverseDate;
 				uids = await folder.SortAsync(search, [orderBy], ct);
@@ -543,11 +546,11 @@ public sealed class ImapEmailService(ImapEmailConfiguration config) : IEmailServ
 			Mailbox = info,
 			Host = _config.Host ?? "",
 			Capabilities = caps,
-			NativeMove = client.Capabilities.HasFlag(ImapCapabilities.Move),
-			SpecialUse = client.Capabilities.HasFlag(ImapCapabilities.SpecialUse),
-			QResyncDelta = client.Capabilities.HasFlag(ImapCapabilities.QuickResync),
-			ServerSort = client.Capabilities.HasFlag(ImapCapabilities.Sort),
-			GmailExtensions = client.Capabilities.HasFlag(ImapCapabilities.GMailExt1),
+			NativeMove = client.Capabilities.Contains(ImapCapability.Move),
+			SpecialUse = client.Capabilities.Contains(ImapCapability.SpecialUse),
+			QResyncDelta = client.Capabilities.Contains(ImapCapability.QuickResync),
+			ServerSort = client.Capabilities.Contains(ImapCapability.Sort),
+			GmailExtensions = client.Capabilities.Contains(ImapCapability.GMailExt1),
 		};
 	}
 
@@ -585,11 +588,23 @@ public sealed class ImapEmailService(ImapEmailConfiguration config) : IEmailServ
 		return await MoveToResolvedAsync(client, messageIds, trash, ct);
 	}
 
-	public Task<DraftResult> CreateReplyDraftAsync(string mailbox, string messageId, string? comment, bool replyAll = false, CancellationToken ct = default)
+	public Task<DraftResult> CreateDraftAsync(string mailbox, EmailDraft draft, string? inReplyToMessageId = null, bool replyAll = false, CancellationToken ct = default)
 		=> throw new NotSupportedException(
-			"Reply-draft creation is not supported on the IMAP backend yet. IMAP has no createReply action; the "
-			+ "substitute (build a MIME reply with In-Reply-To/References headers and APPEND it to Drafts with the "
-			+ "\\Draft flag) is a P2 item per the IMAP-Email-MCP-Scoping doc.");
+			"Draft creation is not supported on the IMAP backend yet. IMAP has no createReply action and no "
+			+ "server-side draft object; the substitute (compose a MIME message — for a reply, set "
+			+ "In-Reply-To/References and quote the original — and APPEND it to Drafts with the \\Draft flag) is "
+			+ "held until the O365 draft pattern settles (see the Email-MCP-Draft-Surface decision).");
+
+	public Task<DraftContent?> ReadDraftAsync(string mailbox, string draftId, CancellationToken ct = default)
+		=> throw new NotSupportedException(
+			"Reading a draft's editable shape is not supported on the IMAP backend yet. Drafts land here only "
+			+ "once IMAP draft composition does (see CreateDraftAsync); held until the O365 pattern settles.");
+
+	public Task<DraftEditResult> EditDraftAsync(string mailbox, string draftId, DraftEdit edit, CancellationToken ct = default)
+		=> throw new NotSupportedException(
+			"Editing a draft is not supported on the IMAP backend yet. IMAP cannot edit a stored message in "
+			+ "place — an edit means APPEND-new + delete-old, so the id changes each time — a shape deferred "
+			+ "until the O365 draft pattern settles (see the Email-MCP-Draft-Surface decision).");
 
 	public Task<SendResult> SendDraftAsync(string mailbox, string draftId, CancellationToken ct = default)
 		=> throw new NotSupportedException(
@@ -606,8 +621,7 @@ public sealed class ImapEmailService(ImapEmailConfiguration config) : IEmailServ
 		try
 		{
 			message = new MimeMessage();
-			string from = string.IsNullOrWhiteSpace(mailbox) ? (_config.DefaultMailbox ?? _config.Username ?? "") : mailbox;
-			message.From.Add(MailboxAddress.Parse(from));
+			message.From.Add(MailboxAddress.Parse(ResolveFrom(mailbox)));
 			AddAddresses(message.To, draft.To);
 			AddAddresses(message.Cc, draft.Cc);
 			AddAddresses(message.Bcc, draft.Bcc);
@@ -617,6 +631,9 @@ public sealed class ImapEmailService(ImapEmailConfiguration config) : IEmailServ
 				body.HtmlBody = draft.Body;
 			else
 				body.TextBody = draft.Body;
+			if (draft.Attachments is { Count: > 0 })
+				foreach (var att in draft.Attachments)
+					body.Attachments.Add(att.Name, att.Content, ParseContentType(att.ContentType));
 			message.Body = body.ToMessageBody();
 			message.MessageId = MimeKit.Utils.MimeUtils.GenerateMessageId();
 		}
@@ -625,6 +642,14 @@ public sealed class ImapEmailService(ImapEmailConfiguration config) : IEmailServ
 			return new SendResult { Success = false, Error = $"Could not compose the message: {ex.Message}" };
 		}
 
+		return await SubmitAsync(message, draft.SaveToSentItems, ct);
+	}
+
+	// SMTP-submit a composed message, then (best-effort) append a copy to the Sent folder — SMTP doesn't file
+	// a Sent copy the way Graph's SaveToSentItems does. A failed Sent-append is never a send failure. Shared by
+	// SendAsync and the reply/forward paths. Returns the Message-ID on success.
+	private async Task<SendResult> SubmitAsync(MimeMessage message, bool saveToSentItems, CancellationToken ct)
+	{
 		try
 		{
 			using (var smtp = await ImapConnection.OpenSmtpAsync(_config, ct))
@@ -638,8 +663,7 @@ public sealed class ImapEmailService(ImapEmailConfiguration config) : IEmailServ
 			return new SendResult { Success = false, Error = ex.Message };
 		}
 
-		// Best-effort Sent-folder append (SMTP doesn't file a copy the way Graph's SaveToSentItems does).
-		if (draft.SaveToSentItems)
+		if (saveToSentItems)
 		{
 			try
 			{
@@ -659,6 +683,130 @@ public sealed class ImapEmailService(ImapEmailConfiguration config) : IEmailServ
 		}
 
 		return new SendResult { Success = true, MessageId = message.MessageId };
+	}
+
+	// Resolve the From address for an outbound message: the per-call mailbox, else the configured default/
+	// username. IMAP is single-account per credential, so this only selects the From header, not the account.
+	private string ResolveFrom(string mailbox)
+		=> string.IsNullOrWhiteSpace(mailbox) ? (_config.DefaultMailbox ?? _config.Username ?? "") : mailbox;
+
+	// One-step threaded reply: fetch the original message, compose a MIME reply (threading headers, Re: subject,
+	// reply-vs-all recipients minus self, quoted original, any new attachments), then SMTP-submit it and append
+	// to Sent. Unlike CreateDraftAsync (Graph-only, NotSupported here), this composes AND sends in one call,
+	// the IMAP peer of the O365 email_send_reply.
+	public async Task<SendResult> ReplyAsync(string mailbox, string messageId, EmailDraft reply, bool replyAll = false, CancellationToken ct = default)
+	{
+		if (!TryDecode(messageId, out var pid))
+			return new SendResult { Success = false, Error = $"Malformed message id '{messageId}'. Expected 'folder:UIDVALIDITY:UID'." };
+
+		MimeMessage original;
+		try
+		{
+			using var client = await ImapConnection.OpenImapAsync(_config, ct);
+			var folder = await GetFolderByPathAsync(client, pid.Folder, ct);
+			if (folder is null)
+				return new SendResult { Success = false, Error = $"The message's folder '{pid.Folder}' could not be found." };
+			await folder.OpenAsync(FolderAccess.ReadOnly, ct);
+			if (folder.UidValidity != pid.Validity)
+				return new SendResult { Success = false, Error = "The message id is stale (UIDVALIDITY changed); re-list the folder for a fresh id." };
+			original = await folder.GetMessageAsync(pid.Uid, ct);
+			await client.DisconnectAsync(true, ct);
+			if (original is null)
+				return new SendResult { Success = false, Error = "The message to reply to was not found." };
+		}
+		catch (Exception ex)
+		{
+			return new SendResult { Success = false, Error = $"Could not load the message to reply to: {ex.Message}" };
+		}
+
+		MimeMessage message;
+		try
+		{
+			message = BuildReply(original, mailbox, reply, replyAll);
+		}
+		catch (Exception ex)
+		{
+			return new SendResult { Success = false, Error = $"Could not compose the reply: {ex.Message}" };
+		}
+
+		return await SubmitAsync(message, reply.SaveToSentItems, ct);
+	}
+
+	// Compose a reply MimeMessage from the original: From = our mailbox; To = the original's Reply-To (else
+	// From); reply-all adds the original To+Cc; our own address and duplicates are stripped. Subject gains a
+	// single Re: prefix; In-Reply-To/References thread it; the body is our content above a quoted original.
+	private MimeMessage BuildReply(MimeMessage original, string mailbox, EmailDraft reply, bool replyAll)
+	{
+		var message = new MimeMessage();
+		string self = ResolveFrom(mailbox);
+		message.From.Add(MailboxAddress.Parse(self));
+
+		// Recipients. Reply-To wins over From for the primary target; reply-all folds in the original To+Cc.
+		var primary = original.ReplyTo.Mailboxes.Any() ? original.ReplyTo.Mailboxes : original.From.Mailboxes;
+		var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { self };
+		foreach (var a in primary)
+			if (seen.Add(a.Address)) message.To.Add(a);
+		if (replyAll)
+		{
+			foreach (var a in original.To.Mailboxes)
+				if (seen.Add(a.Address)) message.To.Add(a);
+			foreach (var a in original.Cc.Mailboxes)
+				if (seen.Add(a.Address)) message.Cc.Add(a);
+		}
+		// If the only recipient was ourselves (a self-sent message), fall back to the original sender.
+		if (message.To.Count == 0)
+			foreach (var a in original.From.Mailboxes)
+				message.To.Add(a);
+
+		string subject = original.Subject ?? string.Empty;
+		message.Subject = subject.StartsWith("Re:", StringComparison.OrdinalIgnoreCase) ? subject : $"Re: {subject}";
+
+		if (!string.IsNullOrEmpty(original.MessageId))
+		{
+			message.InReplyTo = original.MessageId;
+			foreach (var r in original.References)
+				message.References.Add(r);
+			message.References.Add(original.MessageId);
+		}
+
+		var builder = new BodyBuilder();
+		if (reply.BodyFormat == EmailBodyFormat.Html)
+			builder.HtmlBody = reply.Body + BuildHtmlQuote(original);
+		else
+			builder.TextBody = reply.Body + BuildTextQuote(original);
+		if (reply.Attachments is { Count: > 0 })
+			foreach (var att in reply.Attachments)
+				builder.Attachments.Add(att.Name, att.Content, ParseContentType(att.ContentType));
+		message.Body = builder.ToMessageBody();
+		message.MessageId = MimeKit.Utils.MimeUtils.GenerateMessageId();
+		return message;
+	}
+
+	// A plain-text quote block: an attribution line followed by the original body prefixed with "> ".
+	private static string BuildTextQuote(MimeMessage original)
+	{
+		var sb = new StringBuilder();
+		sb.Append("\n\n").Append("On ").Append(original.Date.ToString("f")).Append(", ").Append(FormatSender(original)).Append(" wrote:\n");
+		string body = original.TextBody ?? StripHtml(original.HtmlBody);
+		foreach (var line in (body ?? string.Empty).Replace("\r\n", "\n").Split('\n'))
+			sb.Append("> ").Append(line).Append('\n');
+		return sb.ToString();
+	}
+
+	// An HTML quote block: an attribution line above the original body inside a left-bordered blockquote.
+	private static string BuildHtmlQuote(MimeMessage original)
+	{
+		string inner = original.HtmlBody ?? WebUtility.HtmlEncode(original.TextBody ?? string.Empty).Replace("\n", "<br>");
+		string header = WebUtility.HtmlEncode($"On {original.Date:f}, {FormatSender(original)} wrote:");
+		return $"<br><br><div>{header}</div><blockquote style=\"margin:0 0 0 0.8ex;border-left:2px solid #ccc;padding-left:1ex\">{inner}</blockquote>";
+	}
+
+	// Display form of the original sender for a quote attribution: "Name <addr>", or the bare address.
+	private static string FormatSender(MimeMessage m)
+	{
+		var from = m.From.Mailboxes.FirstOrDefault();
+		if (from is null) return "the sender";
+		return string.IsNullOrWhiteSpace(from.Name) ? from.Address : $"{from.Name} <{from.Address}>";
 	}
 
 	// =====================================================================================
@@ -1123,6 +1271,13 @@ public sealed class ImapEmailService(ImapEmailConfiguration config) : IEmailServ
 			if (!string.IsNullOrWhiteSpace(a))
 				list.Add(MailboxAddress.Parse(a.Trim()));
 	}
+
+	// Map an outbound attachment's content-type string to a MimeKit ContentType, falling back to
+	// application/octet-stream when it's absent or unparseable (an unknown type must not fail a send).
+	private static ContentType ParseContentType(string? contentType)
+		=> !string.IsNullOrWhiteSpace(contentType) && ContentType.TryParse(contentType, out var ct)
+			? ct
+			: new ContentType("application", "octet-stream");
 
 	private static string? NormalizeMessageId(string? messageId)
 	{

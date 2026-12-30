@@ -5,8 +5,8 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Text.Json;
 using Ten99.Aria.Common.Secrets;
+using Ten99.Aria.Integration.Graph;
 using Ten99.Aria.Integration.Graph.Email;
-using AriaGraphClientFactory = Ten99.Aria.Integration.Graph.GraphClientFactory;
 using Ten99.Aria.Mcp.Email.O365.Configuration;
 using Ten99.Aria.Mcp.Email.O365.Operations;
 
@@ -65,7 +65,7 @@ public static class O365EmailTool
 			// probe each. Use the first candidate as the interactive login hint when that mode is active.
 			var (service, _) = await CreateServiceFromConfigAsync(configuration, typedSecrets, genericSecrets, candidates[0], cancellationToken);
 			string? authModeRaw = typedSecrets?.Settings?.AuthMode ?? configuration["O365:Auth:AuthMode"];
-			string authMode = O365GraphClientBuilder.ParseAuthMode(authModeRaw).ToString();
+			string authMode = GraphClientBuilder.ParseAuthMode(authModeRaw).ToString();
 
 			using var gate = new SemaphoreSlim(4);
 			var probes = candidates.Select(async mbx =>
@@ -1428,18 +1428,32 @@ public static class O365EmailTool
 		return new CallToolResult { Content = [new TextContentBlock { Text = JsonSerializer.Serialize(payload, JsonOptions) }] };
 	}
 
-	[McpServerTool(Name = "email_edit_draft")]
-	[Description("Create a DRAFT reply to a message (saved in Drafts). `messageId` is from a list/body tool; "
-		+ "`comment` is your reply text, prepended above the quoted original. `replyAll` addresses all original "
-		+ "recipients (default false: reply to the sender only). This composes a draft and does not send — to "
-		+ "send it, use email_send_draft, which is gated by O365:Auth:AllowSend (off by default). Returns "
-		+ "{id, subject, parentFolderId, webLink}. Targets `mailbox` (UPN) or the default. O365 only.")]
-	public static async Task<CallToolResult> CreateDraft(
+	[McpServerTool(Name = "email_draft_create")]
+	[Description("Create a DRAFT saved in Drafts — a NEW email, or a REPLY when `inReplyTo` (a messageId from a "
+		+ "list/read tool) is given. For a reply, `replyAll` addresses all original recipients (default false: "
+		+ "sender only); the original is quoted and threaded, and `to`/`cc`/`bcc`/`subject` are derived from the "
+		+ "parent (any you pass are ignored). For a new email, `to` (comma/semicolon-separated) is required, plus "
+		+ "optional `cc`/`bcc`/`subject`; `bodyFormat` is `text` (default) or `html`. "
+		+ "ATTACHMENTS (optional, two ways, combinable): `attachmentPaths` is a comma/semicolon-separated list of "
+		+ "LOCAL FILE PATHS the server reads from disk; `inlineAttachments` is a JSON array of in-context bytes "
+		+ "([{\"name\":\"a.pdf\",\"contentType\":\"application/pdf\",\"contentBase64\":\"...\"}]). Large files ride "
+		+ "the draft upload-session path, so files past the ~4 MB inline ceiling work. Composing is UNGATED and "
+		+ "does NOT send — review with email_draft_read / email_draft_edit, then email_send_draft (gated by "
+		+ "O365:Auth:AllowSend, off by default). Returns {id, subject, parentFolderId, webLink}. Targets "
+		+ "`mailbox` (UPN) or the default. O365 only.")]
+	public static async Task<CallToolResult> DraftCreate(
 		IConfiguration configuration,
 		HttpClient httpClient,
-		string messageId,
-		string? comment = null,
+		string? to = null,
+		string? body = null,
+		string? subject = null,
+		string? cc = null,
+		string? bcc = null,
+		string bodyFormat = "text",
+		string? inReplyTo = null,
 		bool replyAll = false,
+		string? attachmentPaths = null,
+		string? inlineAttachments = null,
 		string? mailbox = null,
 		UserSecretHelper<O365EmailConfiguration>? typedSecrets = null,
 		ISecretHelper? genericSecrets = null,
@@ -1447,10 +1461,30 @@ public static class O365EmailTool
 	{
 		try
 		{
-			if (string.IsNullOrWhiteSpace(messageId)) return InputError("`messageId` is required.");
+			bool isReply = !string.IsNullOrWhiteSpace(inReplyTo);
+			var recipients = SplitAddresses(to);
+			if (!isReply && recipients.Count == 0)
+				return InputError("`to` must contain at least one recipient address for a new draft (or pass `inReplyTo` to create a reply draft).");
+
+			long maxOutbound = configuration.GetValue("O365:Auth:MaxOutboundAttachmentBytes", 150L * 1024 * 1024);
+			var (attachments, attachError) = BuildOutboundAttachments(attachmentPaths, inlineAttachments, maxOutbound);
+			if (attachError is not null) return attachError;
+
+			bool isHtml = string.Equals(bodyFormat?.Trim(), "html", StringComparison.OrdinalIgnoreCase);
+
 			var (emailService, resolvedMailbox) = await CreateServiceFromConfigAsync(configuration, typedSecrets, genericSecrets, mailbox, cancellationToken);
-			var draft = await emailService.CreateReplyDraftAsync(resolvedMailbox, messageId, comment, replyAll, cancellationToken);
-			var payload = new { mailbox = resolvedMailbox, draft };
+			var draft = new EmailDraft
+			{
+				To = recipients,
+				Cc = SplitAddresses(cc),
+				Bcc = SplitAddresses(bcc),
+				Subject = subject,
+				Body = body ?? string.Empty,
+				BodyFormat = isHtml ? EmailBodyFormat.Html : EmailBodyFormat.Text,
+				Attachments = attachments,
+			};
+			var result = await emailService.CreateDraftAsync(resolvedMailbox, draft, isReply ? inReplyTo : null, replyAll, cancellationToken);
+			var payload = new { mailbox = resolvedMailbox, isReply, draft = result, attachments = attachments?.Select(a => a.Name).ToArray() };
 			return new CallToolResult { Content = [new TextContentBlock { Text = JsonSerializer.Serialize(payload, JsonOptions) }] };
 		}
 		catch (Exception ex)
@@ -1459,10 +1493,116 @@ public static class O365EmailTool
 		}
 	}
 
+	[McpServerTool(Name = "email_draft_read")]
+	[Description("Read a DRAFT's EDITABLE shape by `draftId` (from email_draft_create or a message id in the "
+		+ "Drafts folder): to/cc/bcc, subject, body + bodyFormat, attachments WITH their ids (needed to remove "
+		+ "on edit), and the reply linkage (isReply, conversationId, and the parent it replies to). This is the "
+		+ "raw composable state, not a rendered reading view — the precursor to email_draft_edit. Returns "
+		+ "{found:false} when no such draft exists. Targets `mailbox` (UPN) or the default. O365 only.")]
+	public static async Task<CallToolResult> DraftRead(
+		IConfiguration configuration,
+		HttpClient httpClient,
+		string draftId,
+		string? mailbox = null,
+		UserSecretHelper<O365EmailConfiguration>? typedSecrets = null,
+		ISecretHelper? genericSecrets = null,
+		CancellationToken cancellationToken = default)
+	{
+		try
+		{
+			if (string.IsNullOrWhiteSpace(draftId)) return InputError("`draftId` is required.");
+			var (emailService, resolvedMailbox) = await CreateServiceFromConfigAsync(configuration, typedSecrets, genericSecrets, mailbox, cancellationToken);
+			var draft = await emailService.ReadDraftAsync(resolvedMailbox, draftId, cancellationToken);
+			object payload = draft is null
+				? new { mailbox = resolvedMailbox, found = false, draftId }
+				: new { mailbox = resolvedMailbox, found = true, draft };
+			return new CallToolResult { Content = [new TextContentBlock { Text = JsonSerializer.Serialize(payload, JsonOptions) }] };
+		}
+		catch (Exception ex)
+		{
+			return InputError($"Error reading draft: {ex.Message}");
+		}
+	}
+
+	[McpServerTool(Name = "email_draft_edit")]
+	[Description("Edit an existing DRAFT by `draftId`. Supply only what changes: `to`/`cc`/`bcc` "
+		+ "(comma/semicolon-separated — a supplied value REPLACES that line), `subject`, `body` (+ `bodyFormat` "
+		+ "`text`/`html`). ATTACHMENTS: add via `attachmentPaths` (local files) and/or `inlineAttachments` (JSON "
+		+ "bytes); remove via `removeAttachmentIds` (comma/semicolon-separated attachment ids from "
+		+ "email_draft_read). REPLY VALIDATION: if you pass `inReplyTo` (the messageId you believe the draft "
+		+ "replies to), the edit first checks the draft still threads onto that message. On a MISMATCH it changes "
+		+ "NOTHING and returns status `confirmationRequired` with the current vs requested target — re-call with "
+		+ "`confirmReplyRetarget=true` to edit it anyway, or omit `inReplyTo` to skip the check. The edit never "
+		+ "re-threads a draft in place. Composing is UNGATED and does NOT send. Targets `mailbox` (UPN) or the "
+		+ "default. O365 only.")]
+	public static async Task<CallToolResult> DraftEditTool(
+		IConfiguration configuration,
+		HttpClient httpClient,
+		string draftId,
+		string? to = null,
+		string? cc = null,
+		string? bcc = null,
+		string? subject = null,
+		string? body = null,
+		string? bodyFormat = null,
+		string? attachmentPaths = null,
+		string? inlineAttachments = null,
+		string? removeAttachmentIds = null,
+		string? inReplyTo = null,
+		bool confirmReplyRetarget = false,
+		string? mailbox = null,
+		UserSecretHelper<O365EmailConfiguration>? typedSecrets = null,
+		ISecretHelper? genericSecrets = null,
+		CancellationToken cancellationToken = default)
+	{
+		try
+		{
+			if (string.IsNullOrWhiteSpace(draftId)) return InputError("`draftId` is required.");
+
+			long maxOutbound = configuration.GetValue("O365:Auth:MaxOutboundAttachmentBytes", 150L * 1024 * 1024);
+			var (addAttachments, attachError) = BuildOutboundAttachments(attachmentPaths, inlineAttachments, maxOutbound);
+			if (attachError is not null) return attachError;
+
+			EmailBodyFormat? fmt = bodyFormat is null
+				? null
+				: string.Equals(bodyFormat.Trim(), "html", StringComparison.OrdinalIgnoreCase) ? EmailBodyFormat.Html : EmailBodyFormat.Text;
+
+			var edit = new DraftEdit
+			{
+				To = to is null ? null : SplitAddresses(to),
+				Cc = cc is null ? null : SplitAddresses(cc),
+				Bcc = bcc is null ? null : SplitAddresses(bcc),
+				Subject = subject,
+				Body = body,
+				BodyFormat = fmt,
+				AddAttachments = addAttachments,
+				RemoveAttachmentIds = string.IsNullOrWhiteSpace(removeAttachmentIds) ? null : SplitPaths(removeAttachmentIds),
+				InReplyToMessageId = inReplyTo,
+				ConfirmReplyRetarget = confirmReplyRetarget,
+			};
+
+			var (emailService, resolvedMailbox) = await CreateServiceFromConfigAsync(configuration, typedSecrets, genericSecrets, mailbox, cancellationToken);
+			var result = await emailService.EditDraftAsync(resolvedMailbox, draftId, edit, cancellationToken);
+
+			object payload = result.Status switch
+			{
+				DraftEditStatus.Applied => (object)new { mailbox = resolvedMailbox, status = "applied", draft = result.Draft },
+				DraftEditStatus.ConfirmationRequired => new { mailbox = resolvedMailbox, status = "confirmationRequired", currentReplyTarget = result.CurrentReplyTarget, requestedReplyTarget = result.RequestedReplyTarget, detail = result.Detail },
+				_ => new { mailbox = resolvedMailbox, status = "notFound", detail = result.Detail },
+			};
+			return new CallToolResult { Content = [new TextContentBlock { Text = JsonSerializer.Serialize(payload, JsonOptions) }] };
+		}
+		catch (Exception ex)
+		{
+			return InputError($"Error editing draft: {ex.Message}");
+		}
+	}
+
 	[McpServerTool(Name = "email_send_draft")]
-	[Description("Send an existing DRAFT by its `messageId` (from email_edit_draft, or a message id in the "
-		+ "Drafts folder) — Graph sends it as-is. Composes with email_edit_draft: draft, optionally review, then "
-		+ "send. Named under email_send* so it is permission-gated alongside email_send. Sending is OFF by "
+	[Description("Send an existing DRAFT by its `messageId` (from email_draft_create, or a message id in the "
+		+ "Drafts folder) — Graph sends it as-is. Composes with the email_draft_* group: create/edit the draft, "
+		+ "optionally review, then send. Named under email_send* so it is permission-gated alongside email_send. "
+		+ "Sending is OFF by "
 		+ "default and must be enabled by the operator with O365:Auth:AllowSend=true. Needs the Mail.Send scope "
 		+ "(or application send permission). Targets `mailbox` (UPN) or the default. O365 only.")]
 	public static async Task<CallToolResult> SendDraft(
@@ -1501,7 +1641,16 @@ public static class O365EmailTool
 		+ "The MCP is a mechanism — deciding WHETHER and WHAT to send is the caller's policy. Sending is OFF by "
 		+ "default and must be enabled by the operator with O365:Auth:AllowSend=true. Needs the "
 		+ "Mail.Send scope (delegated) or application send permission. `saveToSentItems` (default true) keeps a "
-		+ "copy in Sent Items.")]
+		+ "copy in Sent Items. "
+		+ "ATTACHMENTS (optional, two ways, combinable): `attachmentPaths` is a comma/semicolon-separated list of "
+		+ "LOCAL FILE PATHS the server reads from disk (name taken from the filename, content type from its "
+		+ "extension) — the inverse of email_read_attachment's saveToDirectory; `inlineAttachments` is a JSON "
+		+ "array of in-context bytes, [{\"name\":\"a.pdf\",\"contentType\":\"application/pdf\",\"contentBase64\":\"...\"}] "
+		+ "(contentType optional — inferred from the name when omitted). Small sends go via one-shot sendMail; "
+		+ "larger ones (total > ~3 MB) are sent via a draft + chunked upload session, so files well past the "
+		+ "~4 MB sendMail ceiling work. Total attachment bytes are capped by O365:Auth:MaxOutboundAttachmentBytes "
+		+ "(default 150 MB, Graph's per-message maximum) and rejected over it before the Graph call. Note: the "
+		+ "large-file path always keeps a Sent-Items copy (saveToSentItems:false can't be honoured there).")]
 	public static async Task<CallToolResult> Send(
 		IConfiguration configuration,
 		HttpClient httpClient,
@@ -1511,6 +1660,8 @@ public static class O365EmailTool
 		string? cc = null,
 		string? bcc = null,
 		string bodyFormat = "text",
+		string? attachmentPaths = null,
+		string? inlineAttachments = null,
 		bool saveToSentItems = true,
 		string? mailbox = null,
 		UserSecretHelper<O365EmailConfiguration>? typedSecrets = null,
@@ -1528,6 +1679,10 @@ public static class O365EmailTool
 			if (recipients.Count == 0)
 				return InputError("`to` must contain at least one recipient address.");
 
+			long maxOutbound = configuration.GetValue("O365:Auth:MaxOutboundAttachmentBytes", 150L * 1024 * 1024);
+			var (attachments, attachError) = BuildOutboundAttachments(attachmentPaths, inlineAttachments, maxOutbound);
+			if (attachError is not null) return attachError;
+
 			bool isHtml = string.Equals(bodyFormat?.Trim(), "html", StringComparison.OrdinalIgnoreCase);
 
 			var (emailService, resolvedMailbox) = await CreateServiceFromConfigAsync(configuration, typedSecrets, genericSecrets, mailbox, cancellationToken);
@@ -1540,17 +1695,80 @@ public static class O365EmailTool
 				Body = body ?? string.Empty,
 				BodyFormat = isHtml ? EmailBodyFormat.Html : EmailBodyFormat.Text,
 				SaveToSentItems = saveToSentItems,
+				Attachments = attachments,
 			};
 			var result = await emailService.SendAsync(resolvedMailbox, draft, cancellationToken);
 			if (!result.Success)
 				return InputError($"Error sending email: {result.Error}");
 
-			var payload = new { mailbox = resolvedMailbox, sent = true, to = recipients, cc = draft.Cc, bcc = draft.Bcc, messageId = result.MessageId };
+			var payload = new { mailbox = resolvedMailbox, sent = true, to = recipients, cc = draft.Cc, bcc = draft.Bcc, messageId = result.MessageId, attachments = attachments?.Select(a => a.Name).ToArray() };
 			return new CallToolResult { Content = [new TextContentBlock { Text = JsonSerializer.Serialize(payload, JsonOptions) }] };
 		}
 		catch (Exception ex)
 		{
 			return InputError($"Error sending email: {ex.Message}");
+		}
+	}
+
+	[McpServerTool(Name = "email_send_reply")]
+	[Description("Send a threaded REPLY to a message in one step. `messageId` is from a list/body tool; `body` "
+		+ "is your reply text; `bodyFormat` `text` (default) or `html`. `replyAll` (default false) addresses all "
+		+ "original recipients (sender + To + Cc, minus your own mailbox); the default replies to the sender "
+		+ "only. Recipients and the `Re:` subject are derived from the original — you supply only the body (and "
+		+ "optional attachments). The reply threads correctly (In-Reply-To/References), quotes the original, and "
+		+ "keeps a Sent copy. Named under email_send* so it is permission-gated with email_send: sending is OFF by "
+		+ "default and the operator must set O365:Auth:AllowSend=true. Needs the Mail.Send scope. "
+		+ "ATTACHMENTS (optional, two ways, combinable): `attachmentPaths` is a comma/semicolon-separated list of "
+		+ "LOCAL FILE PATHS the server reads from disk; `inlineAttachments` is a JSON array of in-context bytes, "
+		+ "[{\"name\":\"a.pdf\",\"contentType\":\"application/pdf\",\"contentBase64\":\"...\"}] (contentType optional). "
+		+ "Large files go via the chunked upload session; total is capped by O365:Auth:MaxOutboundAttachmentBytes "
+		+ "(default 150 MB) and rejected over the cap before the Graph call. Targets `mailbox` (UPN) or the "
+		+ "default. For a compose-review-then-send workflow use email_draft_create + email_send_draft instead.")]
+	public static async Task<CallToolResult> SendReply(
+		IConfiguration configuration,
+		HttpClient httpClient,
+		string messageId,
+		string body,
+		bool replyAll = false,
+		string bodyFormat = "text",
+		string? attachmentPaths = null,
+		string? inlineAttachments = null,
+		bool saveToSentItems = true,
+		string? mailbox = null,
+		UserSecretHelper<O365EmailConfiguration>? typedSecrets = null,
+		ISecretHelper? genericSecrets = null,
+		CancellationToken cancellationToken = default)
+	{
+		try
+		{
+			if (!configuration.GetValue("O365:Auth:AllowSend", false))
+				return InputError("Sending is disabled by default. An operator must set O365:Auth:AllowSend=true to enable email_send_reply.");
+			if (string.IsNullOrWhiteSpace(messageId))
+				return InputError("`messageId` is required — the message to reply to (from a list/body tool).");
+
+			long maxOutbound = configuration.GetValue("O365:Auth:MaxOutboundAttachmentBytes", 150L * 1024 * 1024);
+			var (attachments, attachError) = BuildOutboundAttachments(attachmentPaths, inlineAttachments, maxOutbound);
+			if (attachError is not null) return attachError;
+
+			var (emailService, resolvedMailbox) = await CreateServiceFromConfigAsync(configuration, typedSecrets, genericSecrets, mailbox, cancellationToken);
+			var reply = new EmailDraft
+			{
+				To = [], // recipients are derived from the original message
+				Body = body ?? string.Empty,
+				BodyFormat = ParseBodyFormat(bodyFormat),
+				SaveToSentItems = saveToSentItems,
+				Attachments = attachments,
+			};
+			var result = await emailService.ReplyAsync(resolvedMailbox, messageId, reply, replyAll, cancellationToken);
+			if (!result.Success)
+				return InputError($"Error sending reply: {result.Error}");
+
+			var payload = new { mailbox = resolvedMailbox, sent = true, replyAll, inReplyTo = messageId, messageId = result.MessageId, attachments = attachments?.Select(a => a.Name).ToArray() };
+			return new CallToolResult { Content = [new TextContentBlock { Text = JsonSerializer.Serialize(payload, JsonOptions) }] };
+		}
+		catch (Exception ex)
+		{
+			return InputError($"Error sending reply: {ex.Message}");
 		}
 	}
 
@@ -1583,7 +1801,7 @@ public static class O365EmailTool
 		if (string.IsNullOrEmpty(mailbox))
 			throw new InvalidOperationException("No mailbox: pass a `mailbox` (UPN) or configure O365:Auth:DefaultMailbox.");
 
-		var graphClient = await O365GraphClientBuilder.BuildAsync(config, mailbox, ct);
+		var graphClient = await GraphClientBuilder.BuildAsync(config, mailbox, ct);
 		var service = new GraphEmailService(graphClient);
 		return (service, mailbox);
 	}
@@ -1639,6 +1857,14 @@ public static class O365EmailTool
 			? []
 			: addresses.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
+	// Split an attachment-path argument on comma OR semicolon, matching the documented
+	// "comma/semicolon-separated" contract and the recipient-splitting behaviour. A bare Windows path
+	// (e.g. C:\...) contains no comma or semicolon, so drive-letter colons are unaffected.
+	private static IReadOnlyList<string> SplitPaths(string? paths)
+		=> string.IsNullOrWhiteSpace(paths)
+			? []
+			: paths.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
 	// Shape an attachment fetch: write to disk when saveToDirectory is set (returns savedPath), else return
 	// base64 under the caller-configured inline cap (O365:Auth:MaxInlineAttachmentBytes).
 	private static CallToolResult AttachmentResult(string mailbox, string messageId, EmailAttachmentContent att, string? saveToDirectory, long maxInlineBytes)
@@ -1667,6 +1893,86 @@ public static class O365EmailTool
 		cleaned = cleaned.Trim().TrimStart('.');
 		return string.IsNullOrEmpty(cleaned) ? "attachment" : cleaned;
 	}
+
+	// Compose the outbound attachment set from the two caller inputs: `attachmentPaths` (csv of local file
+	// paths read from disk) and `inlineAttachments` (a JSON array of in-context bytes). Returns the list (null
+	// when none) OR an InputError result — never both. Enforces the total-size cap before anything is sent, so
+	// an over-cap send fails fast with a clear message rather than with an opaque Graph error.
+	private static (List<OutboundAttachment>? attachments, CallToolResult? error) BuildOutboundAttachments(
+		string? attachmentPaths, string? inlineAttachments, long maxTotalBytes)
+	{
+		var list = new List<OutboundAttachment>();
+
+		foreach (string path in SplitPaths(attachmentPaths))
+		{
+			if (!File.Exists(path))
+				return (null, InputError($"Attachment file not found: '{path}'."));
+			byte[] bytes;
+			try { bytes = File.ReadAllBytes(path); }
+			catch (Exception ex) { return (null, InputError($"Could not read attachment '{path}': {ex.Message}")); }
+			string name = Path.GetFileName(path);
+			list.Add(new OutboundAttachment { Name = name, ContentType = GuessContentType(name), Content = bytes });
+		}
+
+		if (!string.IsNullOrWhiteSpace(inlineAttachments))
+		{
+			InlineAttachmentInput[]? items;
+			try { items = JsonSerializer.Deserialize<InlineAttachmentInput[]>(inlineAttachments, InlineJsonOptions); }
+			catch (JsonException ex) { return (null, InputError($"`inlineAttachments` is not valid JSON: {ex.Message}. Expected [{{\"name\":\"a.pdf\",\"contentBase64\":\"...\"}}].")); }
+
+			foreach (var item in items ?? [])
+			{
+				if (string.IsNullOrWhiteSpace(item.Name))
+					return (null, InputError("Each inlineAttachments item needs a `name`."));
+				if (string.IsNullOrWhiteSpace(item.ContentBase64))
+					return (null, InputError($"inlineAttachments item '{item.Name}' needs `contentBase64`."));
+				byte[] bytes;
+				try { bytes = Convert.FromBase64String(item.ContentBase64); }
+				catch (FormatException) { return (null, InputError($"inlineAttachments item '{item.Name}' has invalid base64 in `contentBase64`.")); }
+				string contentType = string.IsNullOrWhiteSpace(item.ContentType) ? GuessContentType(item.Name) : item.ContentType;
+				list.Add(new OutboundAttachment { Name = item.Name, ContentType = contentType, Content = bytes });
+			}
+		}
+
+		if (list.Count == 0)
+			return (null, null);
+
+		long total = list.Sum(a => (long)a.Content.Length);
+		if (total > maxTotalBytes)
+			return (null, InputError($"Attachments total {total:N0} bytes, over the {maxTotalBytes:N0}-byte cap (MaxOutboundAttachmentBytes). Nothing was sent."));
+
+		return (list, null);
+	}
+
+	// JSON shape for one inlineAttachments item (case-insensitive so name/Name both bind).
+	private sealed record InlineAttachmentInput(string? Name, string? ContentType, string? ContentBase64);
+	private static readonly JsonSerializerOptions InlineJsonOptions = new() { PropertyNameCaseInsensitive = true };
+
+	// Best-effort MIME type from a file name's extension; application/octet-stream when unknown. The backends
+	// also default unknowns to octet-stream, so this only improves the common cases.
+	private static string GuessContentType(string name) => Path.GetExtension(name).ToLowerInvariant() switch
+	{
+		".pdf" => "application/pdf",
+		".png" => "image/png",
+		".jpg" or ".jpeg" => "image/jpeg",
+		".gif" => "image/gif",
+		".webp" => "image/webp",
+		".svg" => "image/svg+xml",
+		".txt" or ".log" => "text/plain",
+		".csv" => "text/csv",
+		".md" => "text/markdown",
+		".html" or ".htm" => "text/html",
+		".json" => "application/json",
+		".xml" => "application/xml",
+		".zip" => "application/zip",
+		".doc" => "application/msword",
+		".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		".xls" => "application/vnd.ms-excel",
+		".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		".ppt" => "application/vnd.ms-powerpoint",
+		".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+		_ => "application/octet-stream",
+	};
 
 	// Envelope for a batched write: totals + per-item results. Null fields (error on success; newId/
 	// fromFolderId for non-move ops) are dropped by the serializer.

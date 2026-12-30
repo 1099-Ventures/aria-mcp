@@ -1,7 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using ModelContextProtocol.Protocol;
 using System.Text.Json;
-using Ten99.Aria.Mcp.Ado.Models;
+using Ten99.Aria.Integration.Ado;
 
 namespace Ten99.Aria.Mcp.Ado.Operations;
 
@@ -76,37 +76,5 @@ internal sealed class AdoRemoveLinkOperation : AdoOperationBase
 		{
 			return Failure("remove_link", ex.Message, config);
 		}
-	}
-
-	// Friendly link-type names → ADO rel reference names. A value already containing a '.' is treated as a
-	// full rel ref name and passed through, so any link type ADO supports is reachable.
-	private static string ResolveRel(string linkType)
-	{
-		string key = linkType.Trim();
-		if (key.Contains('.'))
-			return key;
-
-		return key.ToLowerInvariant() switch
-		{
-			"parent" => "System.LinkTypes.Hierarchy-Reverse",
-			"child" => "System.LinkTypes.Hierarchy-Forward",
-			"related" => "System.LinkTypes.Related",
-			"successor" => "System.LinkTypes.Dependency-Forward",
-			"predecessor" => "System.LinkTypes.Dependency-Reverse",
-			"duplicate" => "System.LinkTypes.Duplicate-Forward",
-			"duplicate-of" or "duplicateof" => "System.LinkTypes.Duplicate-Reverse",
-			_ => throw new ArgumentException(
-				$"Unknown linkType '{linkType}'. Use parent|child|related|successor|predecessor|duplicate|duplicate-of, "
-				+ "or a full rel reference name (e.g. System.LinkTypes.Related)."),
-		};
-	}
-
-	// A relation url ends in the target work item id: .../_apis/wit/workItems/{id}.
-	private static int? TailId(string? url)
-	{
-		if (string.IsNullOrEmpty(url))
-			return null;
-		int slash = url.LastIndexOf('/');
-		return slash >= 0 && int.TryParse(url.AsSpan(slash + 1), out int n) ? n : null;
 	}
 }

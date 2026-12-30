@@ -1,5 +1,5 @@
 using System.Text.Json;
-using Ten99.Aria.Mcp.Ado.Models;
+using Ten99.Aria.Integration.Ado;
 
 namespace Ten99.Aria.Mcp.Ado;
 

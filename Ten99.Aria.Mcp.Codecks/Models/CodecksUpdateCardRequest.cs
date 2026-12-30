@@ -93,4 +93,44 @@ internal class CodecksUpdateCardRequest
 	[JsonPropertyName("masterTags")]
 	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
 	public string[]? MasterTags { get; set; }
+
+	/// <summary>
+	/// Optional: convert the card type. true makes it a Doc (reference material, status-less);
+	/// false converts it back to a work card. Omit to leave the card type unchanged.
+	/// </summary>
+	[JsonPropertyName("isDoc")]
+	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+	public bool? IsDoc { get; set; }
+
+	/// <summary>
+	/// US 777: control flag (not a card field). When true, removes the card from its run by sending an
+	/// explicit <c>sprintId: null</c> — the one way to clear the relation, since an omitted/empty
+	/// <see cref="SprintId"/> reads as "leave unchanged". Mutually exclusive with <see cref="SprintId"/>.
+	/// </summary>
+	[JsonIgnore]
+	public bool? ClearSprint { get; set; }
+
+	/// <summary>
+	/// US 778: control flag (not a card field). When true, removes the card's milestone by sending an
+	/// explicit <c>milestoneId: null</c>, the one way to clear it (an omitted/empty <see cref="MilestoneId"/>
+	/// reads as "leave unchanged"). Mutually exclusive with <see cref="MilestoneId"/>.
+	/// </summary>
+	[JsonIgnore]
+	public bool? ClearMilestone { get; set; }
+
+	/// <summary>
+	/// US 778: control flag (not a card field). When true, clears the card's due date by sending an
+	/// explicit <c>dueDate: null</c>, the one way to clear it (an omitted/empty <see cref="DueDate"/>
+	/// reads as "leave unchanged"). Mutually exclusive with <see cref="DueDate"/>.
+	/// </summary>
+	[JsonIgnore]
+	public bool? ClearDueDate { get; set; }
+
+	/// <summary>
+	/// US 778: control flag (not a card field). When true, unassigns the card by sending an explicit
+	/// <c>assigneeId: null</c>, the one way to clear it (an omitted/empty <see cref="AssigneeId"/>
+	/// reads as "leave unchanged"). Mutually exclusive with <see cref="AssigneeId"/>.
+	/// </summary>
+	[JsonIgnore]
+	public bool? ClearAssignee { get; set; }
 }

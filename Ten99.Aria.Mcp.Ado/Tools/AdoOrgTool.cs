@@ -4,6 +4,7 @@ using ModelContextProtocol.Server;
 using System.ComponentModel;
 using System.Text.Json;
 using Ten99.Aria.Mcp.Ado.Models;
+using Ten99.Aria.Integration.Ado;
 using Ten99.Aria.Mcp.Ado.Operations;
 
 namespace Ten99.Aria.Mcp.Ado;

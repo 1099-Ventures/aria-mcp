@@ -1,10 +1,10 @@
 # ARIA MCP servers
 
 Open-source [Model Context Protocol](https://modelcontextprotocol.io) (MCP) servers from
-[1099 Ventures](https://github.com/1099-Ventures), built in C# for .NET 10.
+[1099 Ventures](https://github.com/1099-Ventures), built in C# for .NET 11.
 
 This repository is a **read-only mirror**, published from the canonical ARIA source. Build it
-with the .NET 10 SDK and `dotnet build`; it is self-contained (no private dependencies). Each
+with the .NET 11 SDK and `dotnet build`; it is self-contained (no private dependencies). Each
 server runs as a `dnx` tool — see its own README for cross-platform run and config details.
 
 ## Servers
@@ -16,10 +16,11 @@ server runs as a `dnx` tool — see its own README for cross-platform run and co
 | [`Ten99.Aria.Mcp.LocalFiles`](Ten99.Aria.Mcp.LocalFiles/README.md) | Local filesystem read/write/search/organise. |
 | [`Ten99.Aria.Mcp.Email.O365`](Ten99.Aria.Mcp.Email.O365/README.md) | Microsoft 365 (Graph) mailbox read/filter/triage. |
 | [`Ten99.Aria.Mcp.Email.Imap`](Ten99.Aria.Mcp.Email.Imap/README.md) | IMAP mailbox read/filter/triage. |
+| [`Ten99.Aria.Mcp.Calendar.O365`](Ten99.Aria.Mcp.Calendar.O365/README.md) | Microsoft 365 (Graph) calendar read/scheduling (events, free/busy, find-times, working hours). |
 
 Shared libraries: `Ten99.Aria.Hosting.Mcp.Core` (stdio MCP host), `Ten99.Aria.Common` (generic
 primitives), and `Ten99.Aria.Identity.EntraId` / `Ten99.Aria.Integration.Graph*` (auth + Graph
-used by the ADO and email servers).
+used by the ADO, email, and calendar servers).
 
 ## Contributing
 

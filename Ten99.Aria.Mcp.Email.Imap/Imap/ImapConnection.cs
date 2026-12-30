@@ -81,23 +81,23 @@ namespace Ten99.Aria.Mcp.Email.Imap.Imap
 		{
 			var caps = client.Capabilities;
 			var list = new List<string>();
-			void Add(string name, ImapCapabilities flag)
+			void Add(string name, ImapCapability capability)
 			{
-				if (caps.HasFlag(flag)) list.Add(name);
+				if (caps.Contains(capability)) list.Add(name);
 			}
 
-			Add("IMAP4rev1", ImapCapabilities.IMAP4rev1);
-			Add("MOVE", ImapCapabilities.Move);
-			Add("UIDPLUS", ImapCapabilities.UidPlus);
-			Add("SPECIAL-USE", ImapCapabilities.SpecialUse);
-			Add("CREATE-SPECIAL-USE", ImapCapabilities.CreateSpecialUse);
-			Add("CONDSTORE", ImapCapabilities.CondStore);
-			Add("QRESYNC", ImapCapabilities.QuickResync);
-			Add("SORT", ImapCapabilities.Sort);
-			Add("THREAD", ImapCapabilities.Thread);
-			Add("ESEARCH", ImapCapabilities.ESearch);
-			Add("IDLE", ImapCapabilities.Idle);
-			Add("X-GM-EXT-1", ImapCapabilities.GMailExt1);
+			Add("IMAP4rev1", ImapCapability.IMAP4rev1);
+			Add("MOVE", ImapCapability.Move);
+			Add("UIDPLUS", ImapCapability.UidPlus);
+			Add("SPECIAL-USE", ImapCapability.SpecialUse);
+			Add("CREATE-SPECIAL-USE", ImapCapability.CreateSpecialUse);
+			Add("CONDSTORE", ImapCapability.CondStore);
+			Add("QRESYNC", ImapCapability.QuickResync);
+			Add("SORT", ImapCapability.Sort);
+			Add("THREAD", ImapCapability.Thread);
+			Add("ESEARCH", ImapCapability.ESearch);
+			Add("IDLE", ImapCapability.Idle);
+			Add("X-GM-EXT-1", ImapCapability.GMailExt1);
 			return list;
 		}
 

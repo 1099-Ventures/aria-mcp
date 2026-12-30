@@ -902,7 +902,13 @@ public static class ImapEmailTool
 		+ "(default) or `html`. Named alone so it can be permission-gated separately (it sends outbound mail). "
 		+ "The MCP is a mechanism — deciding WHETHER and WHAT to send is the caller's policy. Sending is OFF by "
 		+ "default and must be enabled by the operator with Imap:Auth:AllowSend=true. "
-		+ "`saveToSentItems` (default true) appends a copy to the Sent folder when one is resolvable.")]
+		+ "`saveToSentItems` (default true) appends a copy to the Sent folder when one is resolvable. "
+		+ "ATTACHMENTS (optional, two ways, combinable): `attachmentPaths` is a comma/semicolon-separated list of "
+		+ "LOCAL FILE PATHS the server reads from disk (name taken from the filename, content type from its "
+		+ "extension) — the inverse of email_read_attachment's saveToDirectory; `inlineAttachments` is a JSON "
+		+ "array of in-context bytes, [{\"name\":\"a.pdf\",\"contentType\":\"application/pdf\",\"contentBase64\":\"...\"}] "
+		+ "(contentType optional — inferred from the name when omitted). Total attachment bytes are capped by "
+		+ "Imap:Auth:MaxOutboundAttachmentBytes (default 30 MB) and rejected over it before sending.")]
 	public static async Task<CallToolResult> Send(
 		IConfiguration configuration,
 		HttpClient httpClient,
@@ -912,6 +918,8 @@ public static class ImapEmailTool
 		string? cc = null,
 		string? bcc = null,
 		string bodyFormat = "text",
+		string? attachmentPaths = null,
+		string? inlineAttachments = null,
 		bool saveToSentItems = true,
 		string? mailbox = null,
 		UserSecretHelper<ImapEmailConfiguration>? typedSecrets = null,
@@ -929,6 +937,10 @@ public static class ImapEmailTool
 			if (recipients.Count == 0)
 				return InputError("`to` must contain at least one recipient address.");
 
+			long maxOutbound = configuration.GetValue("Imap:Auth:MaxOutboundAttachmentBytes", 30L * 1024 * 1024);
+			var (attachments, attachError) = BuildOutboundAttachments(attachmentPaths, inlineAttachments, maxOutbound);
+			if (attachError is not null) return attachError;
+
 			bool isHtml = string.Equals(bodyFormat?.Trim(), "html", StringComparison.OrdinalIgnoreCase);
 
 			var (emailService, resolvedMailbox) = CreateServiceFromConfig(configuration, typedSecrets, genericSecrets, mailbox);
@@ -941,17 +953,82 @@ public static class ImapEmailTool
 				Body = body ?? string.Empty,
 				BodyFormat = isHtml ? EmailBodyFormat.Html : EmailBodyFormat.Text,
 				SaveToSentItems = saveToSentItems,
+				Attachments = attachments,
 			};
 			var result = await emailService.SendAsync(resolvedMailbox, draft, cancellationToken);
 			if (!result.Success)
 				return InputError($"Error sending email: {result.Error}");
 
-			var payload = new { mailbox = resolvedMailbox, sent = true, to = recipients, cc = draft.Cc, bcc = draft.Bcc, messageId = result.MessageId };
+			var payload = new { mailbox = resolvedMailbox, sent = true, to = recipients, cc = draft.Cc, bcc = draft.Bcc, messageId = result.MessageId, attachments = attachments?.Select(a => a.Name).ToArray() };
 			return new CallToolResult { Content = [new TextContentBlock { Text = JsonSerializer.Serialize(payload, JsonOptions) }] };
 		}
 		catch (Exception ex)
 		{
 			return InputError($"Error sending email: {ex.Message}");
+		}
+	}
+
+	[McpServerTool(Name = "email_send_reply")]
+	[Description("Send a threaded REPLY to a message in one step (via SMTP). `messageId` is from a list/body "
+		+ "tool; `body` is your reply text; `bodyFormat` `text` (default) or `html`. `replyAll` (default false) "
+		+ "addresses all original recipients (sender + To + Cc, minus your own mailbox); the default replies to "
+		+ "the sender only. Recipients and the `Re:` subject are derived from the original — you supply only the "
+		+ "body (and optional attachments). The reply threads correctly (In-Reply-To/References), quotes the "
+		+ "original, and appends a copy to the Sent folder when one is resolvable. Named under email_send* so it "
+		+ "is permission-gated with email_send: sending is OFF by default and the operator must set "
+		+ "Imap:Auth:AllowSend=true. "
+		+ "ATTACHMENTS (optional, two ways, combinable): `attachmentPaths` is a comma/semicolon-separated list of "
+		+ "LOCAL FILE PATHS the server reads from disk; `inlineAttachments` is a JSON array of in-context bytes, "
+		+ "[{\"name\":\"a.pdf\",\"contentType\":\"application/pdf\",\"contentBase64\":\"...\"}] (contentType optional). "
+		+ "Total attachment bytes are capped by Imap:Auth:MaxOutboundAttachmentBytes (default 30 MB) and rejected "
+		+ "over it before sending. Targets `mailbox` or the configured default.")]
+	public static async Task<CallToolResult> SendReply(
+		IConfiguration configuration,
+		HttpClient httpClient,
+		string messageId,
+		string body,
+		bool replyAll = false,
+		string bodyFormat = "text",
+		string? attachmentPaths = null,
+		string? inlineAttachments = null,
+		bool saveToSentItems = true,
+		string? mailbox = null,
+		UserSecretHelper<ImapEmailConfiguration>? typedSecrets = null,
+		ISecretHelper? genericSecrets = null,
+		CancellationToken cancellationToken = default)
+	{
+		try
+		{
+			if (!configuration.GetValue("Imap:Auth:AllowSend", false))
+				return InputError("Sending is disabled by default. An operator must set Imap:Auth:AllowSend=true to enable email_send_reply.");
+			if (string.IsNullOrWhiteSpace(messageId))
+				return InputError("`messageId` is required — the message to reply to (from a list/body tool).");
+
+			long maxOutbound = configuration.GetValue("Imap:Auth:MaxOutboundAttachmentBytes", 30L * 1024 * 1024);
+			var (attachments, attachError) = BuildOutboundAttachments(attachmentPaths, inlineAttachments, maxOutbound);
+			if (attachError is not null) return attachError;
+
+			bool isHtml = string.Equals(bodyFormat?.Trim(), "html", StringComparison.OrdinalIgnoreCase);
+
+			var (emailService, resolvedMailbox) = CreateServiceFromConfig(configuration, typedSecrets, genericSecrets, mailbox);
+			var reply = new EmailDraft
+			{
+				To = [], // recipients are derived from the original message
+				Body = body ?? string.Empty,
+				BodyFormat = isHtml ? EmailBodyFormat.Html : EmailBodyFormat.Text,
+				SaveToSentItems = saveToSentItems,
+				Attachments = attachments,
+			};
+			var result = await emailService.ReplyAsync(resolvedMailbox, messageId, reply, replyAll, cancellationToken);
+			if (!result.Success)
+				return InputError($"Error sending reply: {result.Error}");
+
+			var payload = new { mailbox = resolvedMailbox, sent = true, replyAll, inReplyTo = messageId, messageId = result.MessageId, attachments = attachments?.Select(a => a.Name).ToArray() };
+			return new CallToolResult { Content = [new TextContentBlock { Text = JsonSerializer.Serialize(payload, JsonOptions) }] };
+		}
+		catch (Exception ex)
+		{
+			return InputError($"Error sending reply: {ex.Message}");
 		}
 	}
 
@@ -1040,6 +1117,14 @@ public static class ImapEmailTool
 			? []
 			: addresses.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
+	// Split an attachment-path argument on comma OR semicolon, matching the documented
+	// "comma/semicolon-separated" contract and the recipient-splitting behaviour. A bare Windows path
+	// (e.g. C:\...) contains no comma or semicolon, so drive-letter colons are unaffected.
+	private static IReadOnlyList<string> SplitPaths(string? paths)
+		=> string.IsNullOrWhiteSpace(paths)
+			? []
+			: paths.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
 	// Shape an attachment fetch: write to disk when saveToDirectory is set (returns savedPath), else return
 	// base64 under the caller-configured inline cap (Imap:Auth:MaxInlineAttachmentBytes).
 	private static CallToolResult AttachmentResult(string mailbox, string messageId, EmailAttachmentContent att, string? saveToDirectory, long maxInlineBytes)
@@ -1068,6 +1153,86 @@ public static class ImapEmailTool
 		cleaned = cleaned.Trim().TrimStart('.');
 		return string.IsNullOrEmpty(cleaned) ? "attachment" : cleaned;
 	}
+
+	// Compose the outbound attachment set from the two caller inputs: `attachmentPaths` (csv of local file
+	// paths read from disk) and `inlineAttachments` (a JSON array of in-context bytes). Returns the list (null
+	// when none) OR an InputError result — never both. Enforces the total-size cap before anything is sent, so
+	// an over-cap send fails fast with a clear message rather than at the server.
+	private static (List<OutboundAttachment>? attachments, CallToolResult? error) BuildOutboundAttachments(
+		string? attachmentPaths, string? inlineAttachments, long maxTotalBytes)
+	{
+		var list = new List<OutboundAttachment>();
+
+		foreach (string path in SplitPaths(attachmentPaths))
+		{
+			if (!File.Exists(path))
+				return (null, InputError($"Attachment file not found: '{path}'."));
+			byte[] bytes;
+			try { bytes = File.ReadAllBytes(path); }
+			catch (Exception ex) { return (null, InputError($"Could not read attachment '{path}': {ex.Message}")); }
+			string name = Path.GetFileName(path);
+			list.Add(new OutboundAttachment { Name = name, ContentType = GuessContentType(name), Content = bytes });
+		}
+
+		if (!string.IsNullOrWhiteSpace(inlineAttachments))
+		{
+			InlineAttachmentInput[]? items;
+			try { items = JsonSerializer.Deserialize<InlineAttachmentInput[]>(inlineAttachments, InlineJsonOptions); }
+			catch (JsonException ex) { return (null, InputError($"`inlineAttachments` is not valid JSON: {ex.Message}. Expected [{{\"name\":\"a.pdf\",\"contentBase64\":\"...\"}}].")); }
+
+			foreach (var item in items ?? [])
+			{
+				if (string.IsNullOrWhiteSpace(item.Name))
+					return (null, InputError("Each inlineAttachments item needs a `name`."));
+				if (string.IsNullOrWhiteSpace(item.ContentBase64))
+					return (null, InputError($"inlineAttachments item '{item.Name}' needs `contentBase64`."));
+				byte[] bytes;
+				try { bytes = Convert.FromBase64String(item.ContentBase64); }
+				catch (FormatException) { return (null, InputError($"inlineAttachments item '{item.Name}' has invalid base64 in `contentBase64`.")); }
+				string contentType = string.IsNullOrWhiteSpace(item.ContentType) ? GuessContentType(item.Name) : item.ContentType;
+				list.Add(new OutboundAttachment { Name = item.Name, ContentType = contentType, Content = bytes });
+			}
+		}
+
+		if (list.Count == 0)
+			return (null, null);
+
+		long total = list.Sum(a => (long)a.Content.Length);
+		if (total > maxTotalBytes)
+			return (null, InputError($"Attachments total {total:N0} bytes, over the {maxTotalBytes:N0}-byte cap (MaxOutboundAttachmentBytes). Nothing was sent."));
+
+		return (list, null);
+	}
+
+	// JSON shape for one inlineAttachments item (case-insensitive so name/Name both bind).
+	private sealed record InlineAttachmentInput(string? Name, string? ContentType, string? ContentBase64);
+	private static readonly JsonSerializerOptions InlineJsonOptions = new() { PropertyNameCaseInsensitive = true };
+
+	// Best-effort MIME type from a file name's extension; application/octet-stream when unknown. The backends
+	// also default unknowns to octet-stream, so this only improves the common cases.
+	private static string GuessContentType(string name) => Path.GetExtension(name).ToLowerInvariant() switch
+	{
+		".pdf" => "application/pdf",
+		".png" => "image/png",
+		".jpg" or ".jpeg" => "image/jpeg",
+		".gif" => "image/gif",
+		".webp" => "image/webp",
+		".svg" => "image/svg+xml",
+		".txt" or ".log" => "text/plain",
+		".csv" => "text/csv",
+		".md" => "text/markdown",
+		".html" or ".htm" => "text/html",
+		".json" => "application/json",
+		".xml" => "application/xml",
+		".zip" => "application/zip",
+		".doc" => "application/msword",
+		".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		".xls" => "application/vnd.ms-excel",
+		".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		".ppt" => "application/vnd.ms-powerpoint",
+		".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+		_ => "application/octet-stream",
+	};
 
 	// Envelope for a batched write: totals + per-item results. Null fields (error on success; newId/
 	// fromFolderId for non-move ops) are dropped by the serializer.

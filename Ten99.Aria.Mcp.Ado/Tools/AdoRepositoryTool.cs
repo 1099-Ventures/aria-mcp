@@ -39,7 +39,7 @@ public static class AdoRepositoryTool
 		=> new AdoPullRequestReadOperation().Execute(config, httpClient, action, repositoryId, pullRequestId, project, status, sourceRefName, targetRefName, top, commitIds);
 
 	[McpServerTool(Name = "repo_pull_request_write")]
-	[Description("Write pull requests. action: create (source/target/title[/description/workItems]; set autoComplete for one-call autocomplete with deleteSourceBranch/transitionWorkItems/mergeStrategy) | update (title/description/status active|abandoned/targetRefName/isDraft; toggle autoComplete) | update_reviewers (reviewerIds + reviewerAction add|remove) | vote (Approved|ApprovedWithSuggestions|NoVote|WaitingForAuthor|Rejected). Returns a lean ack {id, status, autoComplete, url}.")]
+	[Description("Write pull requests. action: create (source/target/title[/description/workItems]; set autoComplete for one-call autocomplete with deleteSourceBranch/transitionWorkItems/mergeStrategy) | update (title/description/status active|abandoned/targetRefName/isDraft/workItems; toggle autoComplete) | update_reviewers (reviewerIds + reviewerAction add|remove) | vote (Approved|ApprovedWithSuggestions|NoVote|WaitingForAuthor|Rejected). Returns a lean ack {id, status, autoComplete, url}.")]
 	public static Task<CallToolResult> PullRequestWrite(
 		IConfiguration config, HttpClient httpClient,
 		[Description("create | update | update_reviewers | vote")] string action,
@@ -50,8 +50,8 @@ public static class AdoRepositoryTool
 		[Description("Target branch, e.g. refs/heads/main. Required for create.")] string? targetRefName = null,
 		[Description("PR title. Required for create.")] string? title = null,
 		[Description("PR description (Markdown, max 4000).")] string? description = null,
-		[Description("Whether the PR is a draft.")] bool isDraft = false,
-		[Description("Work item ids to link on create, space/comma-separated (e.g. '425 431').")] string? workItems = null,
+		[Description("Whether the PR is a draft. On update, the draft state is changed only when this is provided.")] bool? isDraft = null,
+		[Description("Work item ids to link, space/comma-separated (e.g. '425 431'). Works on create AND update (update adds the PR link to each work item).")] string? workItems = null,
 		[Description("Enable/disable autocomplete (create or update). true = complete when policies pass.")] bool? autoComplete = null,
 		[Description("Merge strategy for autocomplete: noFastForward | squash | rebase | rebaseMerge.")] string? mergeStrategy = null,
 		[Description("Delete source branch on autocomplete (default false).")] bool deleteSourceBranch = false,

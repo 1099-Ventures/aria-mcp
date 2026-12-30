@@ -34,8 +34,28 @@ internal sealed class JsonPatch
 		return this;
 	}
 
+	/// <summary>Adds a work-item link of the given <paramref name="rel"/> reference name to
+	/// <paramref name="targetId"/>, with an optional link <paramref name="comment"/>. The relation url is the
+	/// target's org-scoped REST url. Used by wit_add_link for any link type (dependency, related, …).</summary>
+	public JsonPatch AddRelation(string orgBaseUrl, string rel, int targetId, string? comment = null)
+	{
+		string url = $"{orgBaseUrl}/_apis/wit/workItems/{targetId}";
+		object value = string.IsNullOrWhiteSpace(comment)
+			? new { rel, url }
+			: new { rel, url, attributes = new { comment } };
+		_ops.Add(new { op = "add", path = "/relations/-", value });
+		return this;
+	}
+
 	/// <summary>Adds a parent link (Hierarchy-Reverse) to the given work item.</summary>
 	public JsonPatch AddParent(string orgBaseUrl, int parentId)
+		=> AddRelation(orgBaseUrl, "System.LinkTypes.Hierarchy-Reverse", parentId);
+
+	/// <summary>Adds an <c>ArtifactLink</c> relation — e.g. links the work item to a pull request
+	/// (<paramref name="artifactUrl"/> = <c>vstfs:///Git/PullRequestId/{projectId}%2F{repoId}%2F{prId}</c>,
+	/// <paramref name="name"/> = "Pull Request"). This is how a work item is associated with an existing PR;
+	/// the PR update API does not accept work-item refs post-create.</summary>
+	public JsonPatch AddArtifactLink(string artifactUrl, string name)
 	{
 		_ops.Add(new
 		{
@@ -43,8 +63,9 @@ internal sealed class JsonPatch
 			path = "/relations/-",
 			value = new
 			{
-				rel = "System.LinkTypes.Hierarchy-Reverse",
-				url = $"{orgBaseUrl}/_apis/wit/workItems/{parentId}"
+				rel = "ArtifactLink",
+				url = artifactUrl,
+				attributes = new { name }
 			}
 		});
 		return this;

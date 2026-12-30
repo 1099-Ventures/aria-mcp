@@ -422,27 +422,231 @@ public class GraphEmailService(GraphServiceClient graphClient) : IEmailService
 		CancellationToken ct = default)
 		=> MoveAsync(mailbox, messageIds, "deleteditems", ct);
 
-	public async Task<DraftResult> CreateReplyDraftAsync(string mailbox, string messageId, string? comment, bool replyAll = false, CancellationToken ct = default)
+	public async Task<DraftResult> CreateDraftAsync(string mailbox, EmailDraft draft, string? inReplyToMessageId = null, bool replyAll = false, CancellationToken ct = default)
 	{
-		// createReply / createReplyAll build a draft in Drafts with the original quoted and `comment` inserted
-		// above it — no send. Returns the created draft message.
-		Message? draft = replyAll
-			? await graphClient.Users[mailbox].Messages[messageId].CreateReplyAll
-				.PostAsync(new Microsoft.Graph.Users.Item.Messages.Item.CreateReplyAll.CreateReplyAllPostRequestBody { Comment = comment }, cancellationToken: ct)
-			: await graphClient.Users[mailbox].Messages[messageId].CreateReply
-				.PostAsync(new Microsoft.Graph.Users.Item.Messages.Item.CreateReply.CreateReplyPostRequestBody { Comment = comment }, cancellationToken: ct);
+		// Reply draft: createReply/createReplyAll builds a Drafts message with the original quoted (Graph sets
+		// the In-Reply-To/References headers on send, not on the draft); we layer the body and attachments, no
+		// send. To/Cc/Bcc/Subject are derived from the parent, per contract.
+		if (!string.IsNullOrWhiteSpace(inReplyToMessageId))
+		{
+			bool html = draft.BodyFormat == EmailBodyFormat.Html;
+			// createReply/All builds the Drafts message with the parent quoted and threading set by Graph. The
+			// reply body is HTML, so we always set it via a follow-up PATCH (Comment=null) and convert a text
+			// draft to HTML first — dropping raw text in as the Comment collapses its line breaks (Bug 859).
+			Message? reply = replyAll
+				? await graphClient.Users[mailbox].Messages[inReplyToMessageId].CreateReplyAll
+					.PostAsync(new Microsoft.Graph.Users.Item.Messages.Item.CreateReplyAll.CreateReplyAllPostRequestBody { Comment = null }, cancellationToken: ct)
+				: await graphClient.Users[mailbox].Messages[inReplyToMessageId].CreateReply
+					.PostAsync(new Microsoft.Graph.Users.Item.Messages.Item.CreateReply.CreateReplyPostRequestBody { Comment = null }, cancellationToken: ct);
 
-		if (draft?.Id is null)
-			throw new InvalidOperationException("The reply draft was not created (no draft id returned).");
+			if (reply?.Id is not { Length: > 0 } replyId)
+				throw new InvalidOperationException("The reply draft was not created (no draft id returned).");
+
+			string quoted = reply.Body?.Content ?? string.Empty;
+			string bodyHtml = html ? draft.Body : TextToHtml(draft.Body);
+			await graphClient.Users[mailbox].Messages[replyId].PatchAsync(new Message
+			{
+				Body = new ItemBody { ContentType = BodyType.Html, Content = bodyHtml + quoted },
+			}, cancellationToken: ct);
+
+			var replyAttachError = await AddAttachmentsAsync(mailbox, replyId, draft.Attachments, ct);
+			if (replyAttachError is not null)
+				throw new InvalidOperationException(replyAttachError.Error ?? "Attachment upload to the reply draft did not complete.");
+
+			return new DraftResult
+			{
+				Id = replyId,
+				Subject = reply.Subject ?? "(no subject)",
+				ParentFolderId = reply.ParentFolderId,
+				WebLink = reply.WebLink,
+			};
+		}
+
+		// New draft: POST the composed message to /messages — it lands in Drafts — then add attachments.
+		if (draft.To is null || draft.To.Count == 0)
+			throw new ArgumentException("A new draft needs at least one 'to' recipient.");
+
+		var message = BuildCoreMessage(draft);
+		Message? created;
+		try
+		{
+			created = await graphClient.Users[mailbox].Messages.PostAsync(message, cancellationToken: ct);
+		}
+		catch (Microsoft.Kiota.Abstractions.ApiException apiEx)
+		{
+			// Surface the real Graph reason + the exact wire body instead of the SDK's opaque "unable to
+			// deserialize" (Bug 856). Same unmask pattern as CreateInboxRuleAsync.
+			throw new InvalidOperationException(
+				$"Graph rejected the draft (HTTP {apiEx.ResponseStatusCode}): {GraphErrorDetail(apiEx)}. Request body sent: {await SerializeForDiagnosticsAsync(message)}", apiEx);
+		}
+		if (created?.Id is not { Length: > 0 } messageId)
+			throw new InvalidOperationException("Graph did not return a draft message id.");
+
+		var attachError = await AddAttachmentsAsync(mailbox, messageId, draft.Attachments, ct);
+		if (attachError is not null)
+			throw new InvalidOperationException(attachError.Error ?? "Attachment upload to the draft did not complete.");
 
 		return new DraftResult
 		{
+			Id = messageId,
+			Subject = created.Subject ?? draft.Subject ?? "(no subject)",
+			ParentFolderId = created.ParentFolderId,
+			WebLink = created.WebLink,
+		};
+	}
+
+	public async Task<DraftContent?> ReadDraftAsync(string mailbox, string draftId, CancellationToken ct = default)
+	{
+		Message? draft;
+		try
+		{
+			draft = await graphClient.Users[mailbox].Messages[draftId].GetAsync(rc =>
+			{
+				rc.QueryParameters.Select = ["id", "subject", "body", "toRecipients", "ccRecipients", "bccRecipients", "isDraft", "conversationId", "internetMessageHeaders", "parentFolderId", "webLink"];
+				// PidTagConversationIndex (Binary 0x0071): a reply draft carries no In-Reply-To header (Graph
+				// sets threading headers on send), so detect a reply from the conversation index (Bug 859).
+				rc.QueryParameters.Expand = ["singleValueExtendedProperties($filter=id eq 'Binary 0x0071')"];
+			}, cancellationToken: ct);
+		}
+		catch (ODataError)
+		{
+			return null;
+		}
+		if (draft?.Id is null)
+			return null;
+
+		string? inReplyTo = HeaderValue(draft.InternetMessageHeaders, "In-Reply-To");
+		var attachments = await GetAttachmentsAsync(mailbox, draftId, ct);
+
+		return new DraftContent
+		{
 			Id = draft.Id,
-			Subject = draft.Subject ?? "(no subject)",
+			Subject = draft.Subject,
+			To = AddressesOf(draft.ToRecipients) ?? [],
+			Cc = AddressesOf(draft.CcRecipients) ?? [],
+			Bcc = AddressesOf(draft.BccRecipients) ?? [],
+			Body = draft.Body?.Content,
+			BodyFormat = draft.Body?.ContentType == BodyType.Html ? EmailBodyFormat.Html : EmailBodyFormat.Text,
+			Attachments = attachments,
+			IsReply = !string.IsNullOrEmpty(inReplyTo) || IsReplyByConversationIndex(draft),
+			ConversationId = draft.ConversationId,
+			InReplyToInternetMessageId = inReplyTo,
 			ParentFolderId = draft.ParentFolderId,
 			WebLink = draft.WebLink,
 		};
 	}
+
+	public async Task<DraftEditResult> EditDraftAsync(string mailbox, string draftId, DraftEdit edit, CancellationToken ct = default)
+	{
+		// Load the draft head: existence check + the fields needed to validate a reply-target assertion.
+		Message? draft;
+		try
+		{
+			draft = await graphClient.Users[mailbox].Messages[draftId].GetAsync(rc =>
+			{
+				rc.QueryParameters.Select = ["id", "conversationId", "internetMessageHeaders", "isDraft"];
+			}, cancellationToken: ct);
+		}
+		catch (ODataError)
+		{
+			return new DraftEditResult { Status = DraftEditStatus.NotFound, Detail = $"No message with id '{draftId}' in {mailbox}." };
+		}
+		if (draft?.Id is null)
+			return new DraftEditResult { Status = DraftEditStatus.NotFound, Detail = $"No message with id '{draftId}' in {mailbox}." };
+
+		// Reply-target validation — never re-threads in place; a mismatch halts until the caller confirms.
+		if (!string.IsNullOrWhiteSpace(edit.InReplyToMessageId))
+		{
+			var mismatch = await ValidateReplyTargetAsync(mailbox, draft, edit.InReplyToMessageId!, ct);
+			if (mismatch is not null && !edit.ConfirmReplyRetarget)
+				return mismatch;
+		}
+
+		// Field changes — only the supplied ones (null = untouched).
+		var patch = new Message();
+		bool anyFieldChange = false;
+		if (edit.Subject is not null) { patch.Subject = edit.Subject; anyFieldChange = true; }
+		if (edit.Body is not null)
+		{
+			var fmt = edit.BodyFormat ?? EmailBodyFormat.Text;
+			patch.Body = new ItemBody { ContentType = fmt == EmailBodyFormat.Html ? BodyType.Html : BodyType.Text, Content = edit.Body };
+			anyFieldChange = true;
+		}
+		if (edit.To is not null) { patch.ToRecipients = ToRecipients(edit.To); anyFieldChange = true; }
+		if (edit.Cc is not null) { patch.CcRecipients = ToRecipients(edit.Cc); anyFieldChange = true; }
+		if (edit.Bcc is not null) { patch.BccRecipients = ToRecipients(edit.Bcc); anyFieldChange = true; }
+		if (anyFieldChange)
+			await graphClient.Users[mailbox].Messages[draftId].PatchAsync(patch, cancellationToken: ct);
+
+		// Remove attachments by id, then add new ones (direct under 3 MB, else via an upload session).
+		foreach (var attId in edit.RemoveAttachmentIds ?? [])
+			await graphClient.Users[mailbox].Messages[draftId].Attachments[attId].DeleteAsync(cancellationToken: ct);
+
+		var addError = await AddAttachmentsAsync(mailbox, draftId, edit.AddAttachments, ct);
+		if (addError is not null)
+			throw new InvalidOperationException(addError.Error ?? "Attachment upload to the draft did not complete.");
+
+		var updated = await graphClient.Users[mailbox].Messages[draftId].GetAsync(rc =>
+		{
+			rc.QueryParameters.Select = ["id", "subject", "parentFolderId", "webLink"];
+		}, cancellationToken: ct);
+
+		return new DraftEditResult
+		{
+			Status = DraftEditStatus.Applied,
+			Draft = new DraftResult
+			{
+				Id = draftId,
+				Subject = updated?.Subject ?? "(no subject)",
+				ParentFolderId = updated?.ParentFolderId,
+				WebLink = updated?.WebLink,
+			},
+		};
+	}
+
+	// Check that `draft` threads onto the message `inReplyToMessageId`. Returns a ConfirmationRequired result
+	// when it does not (nothing is changed); null when it matches, so the edit may proceed. The primary signal
+	// is a shared conversationId; the In-Reply-To header is the fallback and the human-readable target.
+	private async Task<DraftEditResult?> ValidateReplyTargetAsync(string mailbox, Message draft, string inReplyToMessageId, CancellationToken ct)
+	{
+		Message? target;
+		try
+		{
+			target = await graphClient.Users[mailbox].Messages[inReplyToMessageId].GetAsync(rc =>
+			{
+				rc.QueryParameters.Select = ["id", "conversationId", "internetMessageId", "subject"];
+			}, cancellationToken: ct);
+		}
+		catch (ODataError)
+		{
+			target = null;
+		}
+
+		string? draftInReplyTo = HeaderValue(draft.InternetMessageHeaders, "In-Reply-To");
+
+		bool sameConversation = target?.ConversationId is { Length: > 0 } tc
+			&& string.Equals(tc, draft.ConversationId, StringComparison.Ordinal);
+		bool sameHeader = target?.InternetMessageId is { Length: > 0 } ti
+			&& !string.IsNullOrEmpty(draftInReplyTo)
+			&& string.Equals(ti.Trim(), draftInReplyTo!.Trim(), StringComparison.OrdinalIgnoreCase);
+
+		if (sameConversation || sameHeader)
+			return null;
+
+		return new DraftEditResult
+		{
+			Status = DraftEditStatus.ConfirmationRequired,
+			CurrentReplyTarget = string.IsNullOrEmpty(draftInReplyTo) ? "(standalone draft — not a reply)" : draftInReplyTo,
+			RequestedReplyTarget = target?.InternetMessageId is { Length: > 0 } imid
+				? imid
+				: $"message id '{inReplyToMessageId}'{(target is null ? " (not found in mailbox)" : "")}",
+			Detail = "The draft does not thread onto the asserted message, so no change was made. "
+				+ "Re-submit with confirmReplyRetarget=true to edit it anyway, or omit inReplyTo to skip the check.",
+		};
+	}
+
+	private static string? HeaderValue(List<InternetMessageHeader>? headers, string name)
+		=> headers?.FirstOrDefault(h => string.Equals(h.Name, name, StringComparison.OrdinalIgnoreCase))?.Value;
 
 	public async Task<SendResult> SendDraftAsync(string mailbox, string draftId, CancellationToken ct = default)
 	{
@@ -458,6 +662,17 @@ public class GraphEmailService(GraphServiceClient graphClient) : IEmailService
 		}
 	}
 
+	// Graph's one-shot sendMail carries the whole message in a single request (~4 MB ceiling, no chunking).
+	// At or below this total attachment size we use it — the cheapest path, no draft round-trips. Above it we
+	// compose a draft and upload the attachments, which is the only way Graph accepts large files (US 781).
+	private const long SendMailTotalCeiling = 3L * 1024 * 1024;
+	// Graph accepts an attachment added directly to a draft only when it is under 3 MB; larger ones must go via
+	// an upload session. (The per-item threshold, distinct from the whole-message sendMail ceiling above.)
+	private const long DirectAttachCeiling = 3L * 1024 * 1024;
+	// Upload slice size for the large-file session — a multiple of 320 KiB as Graph requires for all but the
+	// final slice.
+	private const int UploadSliceSize = 320 * 1024 * 10;
+
 	public async Task<SendResult> SendAsync(
 		string mailbox,
 		EmailDraft draft,
@@ -466,19 +681,19 @@ public class GraphEmailService(GraphServiceClient graphClient) : IEmailService
 		if (draft.To is null || draft.To.Count == 0)
 			return new SendResult { Success = false, Error = "At least one 'to' recipient is required." };
 
-		var message = new Message
-		{
-			Subject = draft.Subject,
-			Body = new ItemBody
-			{
-				ContentType = draft.BodyFormat == EmailBodyFormat.Html ? BodyType.Html : BodyType.Text,
-				Content = draft.Body,
-			},
-			ToRecipients = ToRecipients(draft.To),
-			CcRecipients = ToRecipients(draft.Cc),
-			BccRecipients = ToRecipients(draft.Bcc),
-		};
+		long totalAttachmentBytes = draft.Attachments?.Sum(a => (long)a.Content.Length) ?? 0;
 
+		// Small or no attachments → the one-shot sendMail. Large → draft + upload session + send (US 781).
+		return totalAttachmentBytes <= SendMailTotalCeiling
+			? await SendViaSendMailAsync(mailbox, draft, ct)
+			: await SendViaDraftAsync(mailbox, draft, ct);
+	}
+
+	// The one-shot path: the entire message (attachments inline) in a single sendMail request.
+	private async Task<SendResult> SendViaSendMailAsync(string mailbox, EmailDraft draft, CancellationToken ct)
+	{
+		var message = BuildCoreMessage(draft);
+		message.Attachments = ToAttachments(draft.Attachments);
 		try
 		{
 			// sendMail is fire-and-forget (HTTP 202) — Graph does not return the created message, so there
@@ -495,6 +710,156 @@ public class GraphEmailService(GraphServiceClient graphClient) : IEmailService
 		{
 			return new SendResult { Success = false, Error = ex.Error?.Message ?? ex.Message };
 		}
+	}
+
+	// The large-file path (US 781): create a draft, add each attachment (direct under 3 MB, else via an upload
+	// session with chunked PUTs), then send the draft. Graph's message/send endpoint always files a Sent-Items
+	// copy, so SaveToSentItems:false cannot be honoured here — large sends always keep a Sent record.
+	private async Task<SendResult> SendViaDraftAsync(string mailbox, EmailDraft draft, CancellationToken ct)
+	{
+		try
+		{
+			var created = await graphClient.Users[mailbox].Messages.PostAsync(BuildCoreMessage(draft), cancellationToken: ct);
+			if (created?.Id is not { Length: > 0 } messageId)
+				return new SendResult { Success = false, Error = "Graph did not return a draft message id; nothing was sent." };
+
+			var attachError = await AddAttachmentsAsync(mailbox, messageId, draft.Attachments, ct);
+			if (attachError is not null)
+				return attachError;
+
+			await graphClient.Users[mailbox].Messages[messageId].Send.PostAsync(cancellationToken: ct);
+			return new SendResult { Success = true, MessageId = created.InternetMessageId };
+		}
+		catch (ODataError ex)
+		{
+			return new SendResult { Success = false, Error = ex.Error?.Message ?? ex.Message };
+		}
+	}
+
+	// Add each outbound attachment to an existing draft (direct under 3 MB, else via an upload session with
+	// chunked PUTs — the US 781 large-file path). Returns a failure SendResult if an upload did not complete,
+	// else null when every attachment was added. Shared by SendViaDraftAsync and the reply/forward paths.
+	private async Task<SendResult?> AddAttachmentsAsync(string mailbox, string messageId, IReadOnlyList<OutboundAttachment>? attachments, CancellationToken ct)
+	{
+		foreach (var att in attachments ?? [])
+		{
+			string contentType = string.IsNullOrWhiteSpace(att.ContentType) ? "application/octet-stream" : att.ContentType;
+			if (att.Content.LongLength < DirectAttachCeiling)
+			{
+				await graphClient.Users[mailbox].Messages[messageId].Attachments
+					.PostAsync(new FileAttachment
+					{
+						OdataType = "#microsoft.graph.fileAttachment",
+						Name = att.Name,
+						ContentType = contentType,
+						ContentBytes = att.Content,
+					}, cancellationToken: ct);
+			}
+			else
+			{
+				var uploadSession = await graphClient.Users[mailbox].Messages[messageId].Attachments.CreateUploadSession
+					.PostAsync(new Microsoft.Graph.Users.Item.Messages.Item.Attachments.CreateUploadSession.CreateUploadSessionPostRequestBody
+					{
+						AttachmentItem = new AttachmentItem
+						{
+							AttachmentType = AttachmentType.File,
+							Name = att.Name,
+							ContentType = contentType,
+							Size = att.Content.LongLength,
+						},
+					}, cancellationToken: ct);
+
+				using var stream = new MemoryStream(att.Content);
+				var uploadTask = new LargeFileUploadTask<FileAttachment>(uploadSession, stream, UploadSliceSize, graphClient.RequestAdapter);
+				var uploadResult = await uploadTask.UploadAsync();
+				if (!uploadResult.UploadSucceeded)
+					return new SendResult { Success = false, Error = $"Upload of attachment '{att.Name}' did not complete; the draft was not sent." };
+			}
+		}
+		return null;
+	}
+
+	// One-step threaded reply: createReply/createReplyAll builds a Drafts message with the original quoted and
+	// the threading headers (In-Reply-To/References) set by Graph; we then layer the body, any attachments
+	// (reusing the upload-session path), and send. The draft+send route always files a Sent-Items copy. For a
+	// text reply the body goes in the `comment` (inserted above the quote); for HTML we prepend our content to
+	// the draft body, because the comment field would be HTML-escaped and render as markup text.
+	public async Task<SendResult> ReplyAsync(string mailbox, string messageId, EmailDraft reply, bool replyAll = false, CancellationToken ct = default)
+	{
+		try
+		{
+			bool html = reply.BodyFormat == EmailBodyFormat.Html;
+			Message? draft = replyAll
+				? await graphClient.Users[mailbox].Messages[messageId].CreateReplyAll
+					.PostAsync(new Microsoft.Graph.Users.Item.Messages.Item.CreateReplyAll.CreateReplyAllPostRequestBody { Comment = html ? null : reply.Body }, cancellationToken: ct)
+				: await graphClient.Users[mailbox].Messages[messageId].CreateReply
+					.PostAsync(new Microsoft.Graph.Users.Item.Messages.Item.CreateReply.CreateReplyPostRequestBody { Comment = html ? null : reply.Body }, cancellationToken: ct);
+
+			if (draft?.Id is not { Length: > 0 } draftId)
+				return new SendResult { Success = false, Error = "Graph did not return a reply draft id; nothing was sent." };
+
+			if (html)
+			{
+				// Prepend our HTML above the quoted original Graph already placed in the draft body.
+				string quoted = draft.Body?.Content ?? string.Empty;
+				await graphClient.Users[mailbox].Messages[draftId].PatchAsync(new Message
+				{
+					Body = new ItemBody { ContentType = BodyType.Html, Content = reply.Body + quoted },
+				}, cancellationToken: ct);
+			}
+
+			var attachError = await AddAttachmentsAsync(mailbox, draftId, reply.Attachments, ct);
+			if (attachError is not null)
+				return attachError;
+
+			await graphClient.Users[mailbox].Messages[draftId].Send.PostAsync(cancellationToken: ct);
+			return new SendResult { Success = true, MessageId = draft.InternetMessageId };
+		}
+		catch (ODataError ex)
+		{
+			return new SendResult { Success = false, Error = ex.Error?.Message ?? ex.Message };
+		}
+	}
+
+	// Recipients + subject + body, shared by both send paths. Attachments are layered on separately (inline for
+	// sendMail, uploaded for the draft path).
+	private static Message BuildCoreMessage(EmailDraft draft)
+	{
+		var message = new Message
+		{
+			Subject = draft.Subject,
+			Body = new ItemBody
+			{
+				ContentType = draft.BodyFormat == EmailBodyFormat.Html ? BodyType.Html : BodyType.Text,
+				Content = draft.Body,
+			},
+			ToRecipients = ToRecipients(draft.To),
+			CcRecipients = ToRecipients(draft.Cc),
+			BccRecipients = ToRecipients(draft.Bcc),
+		};
+		// Kiota backing-store defect (Graph 6.12 / Kiota 2.0): a model built with object initializers serialises
+		// an invalid body on its FIRST pass, rejected by Graph as UnableToDeserializePostBody. Marking the store
+		// initialised makes the request serialisation emit the full, valid body (Bug 856).
+		((Microsoft.Kiota.Abstractions.Store.IBackedModel)message).BackingStore.InitializationCompleted = true;
+		return message;
+	}
+
+	// Map outbound attachments to Graph FileAttachments for the sendMail message; null/empty → null so the
+	// SDK omits the field. These ride the one-shot sendMail body — fine for small files (Graph caps the whole
+	// message at ~4 MB base64-inflated); large-file support needs the draft + upload-session path (separate US).
+	private static List<Attachment>? ToAttachments(IReadOnlyList<OutboundAttachment>? attachments)
+	{
+		if (attachments is null || attachments.Count == 0)
+			return null;
+		return attachments
+			.Select(a => (Attachment)new FileAttachment
+			{
+				OdataType = "#microsoft.graph.fileAttachment",
+				Name = a.Name,
+				ContentType = string.IsNullOrWhiteSpace(a.ContentType) ? "application/octet-stream" : a.ContentType,
+				ContentBytes = a.Content,
+			})
+			.ToList();
 	}
 
 	// Map addresses to Graph recipients; null/empty → null so the SDK omits the field entirely.
@@ -987,6 +1352,41 @@ public class GraphEmailService(GraphServiceClient graphClient) : IEmailService
 		=> apiEx is ODataError { Error: { } err }
 			? $"{err.Message} (code: {err.Code})"
 			: $"{apiEx.Message} — if the status is 403, the mailbox is likely missing the MailboxSettings.ReadWrite scope (add it via O365:Auth:AdditionalScopes)";
+
+	// Generic unmask helpers shared by the message-write paths (draft/send): surface the real Graph reason and
+	// the exact wire body instead of the SDK's opaque "unable to deserialize". The MessageRule overload above
+	// stays the more specific match for rule calls.
+	private static async Task<string> SerializeForDiagnosticsAsync(Microsoft.Kiota.Abstractions.Serialization.IParsable body)
+	{
+		try { return await Microsoft.Kiota.Abstractions.Serialization.KiotaSerializer.SerializeAsStringAsync("application/json", body); }
+		catch (Exception ex) { return $"(could not serialise request body: {ex.Message})"; }
+	}
+
+	private static string GraphErrorDetail(Microsoft.Kiota.Abstractions.ApiException apiEx)
+		=> apiEx is ODataError { Error: { } err } ? $"{err.Message} (code: {err.Code})" : apiEx.Message;
+
+	// Convert plain text to minimal HTML for insertion into an HTML reply body: escape, paragraphs on blank
+	// lines, <br> on single newlines. Without this a text reply's line breaks are lost in the HTML body (Bug 859).
+	private static string TextToHtml(string text)
+	{
+		if (string.IsNullOrEmpty(text)) return string.Empty;
+		var normalised = System.Net.WebUtility.HtmlEncode(text).Replace("\r\n", "\n").Replace("\r", "\n");
+		return string.Concat(normalised
+			.Split("\n\n", StringSplitOptions.None)
+			.Select(p => "<p>" + p.Replace("\n", "<br>") + "</p>"));
+	}
+
+	// A reply draft has no In-Reply-To header, so detect it from PidTagConversationIndex (Binary 0x0071):
+	// 22 bytes for a conversation root, +5 per reply level (Bug 859).
+	private static bool IsReplyByConversationIndex(Message draft)
+	{
+		// The GET expands only PidTagConversationIndex, so take the single returned property. Graph echoes its
+		// id as "Binary 0x71" (not the requested "Binary 0x0071"), so match on value presence, not the id.
+		var b64 = draft.SingleValueExtendedProperties?.FirstOrDefault(p => !string.IsNullOrEmpty(p.Value))?.Value;
+		if (string.IsNullOrEmpty(b64)) return false;
+		try { return Convert.FromBase64String(b64).Length > 22; }
+		catch { return false; }
+	}
 
 	private static Importance? ParseImportance(string? s)
 		=> string.IsNullOrWhiteSpace(s) ? null : Enum.TryParse<Importance>(s, ignoreCase: true, out var v) ? v : null;

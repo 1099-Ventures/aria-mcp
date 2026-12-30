@@ -57,18 +57,32 @@ internal class CodecksUpdateCardOperation(SemaphoreSlim rateLimiter, ref DateTim
 
 		if (!string.IsNullOrWhiteSpace(request.AssigneeId))
 			payload["assigneeId"] = request.AssigneeId;
+		else if (request.ClearAssignee == true)
+			// US 778: explicit null unassigns the card. Serialized via JsonRequestOptions (no WhenWritingNull
+			// ignore), so the null reaches the API as {assigneeId:null}.
+			payload["assigneeId"] = null;
 
 		if (!string.IsNullOrWhiteSpace(request.DueDate))
 			payload["dueDate"] = request.DueDate;
+		else if (request.ClearDueDate == true)
+			// US 778: explicit null clears the due date → {dueDate:null}.
+			payload["dueDate"] = null;
 
 		if (!string.IsNullOrWhiteSpace(request.DeckId))
 			payload["deckId"] = request.DeckId;
 
 		if (!string.IsNullOrWhiteSpace(request.MilestoneId))
 			payload["milestoneId"] = request.MilestoneId;
+		else if (request.ClearMilestone == true)
+			// US 778: explicit null removes the milestone → {milestoneId:null}.
+			payload["milestoneId"] = null;
 
 		if (!string.IsNullOrWhiteSpace(request.SprintId))
 			payload["sprintId"] = request.SprintId;
+		else if (request.ClearSprint == true)
+			// US 777: explicit null removes the card from its run. The dispatch payload is serialized with
+			// JsonRequestOptions (no WhenWritingNull ignore), so the null reaches the API as {sprintId:null}.
+			payload["sprintId"] = null;
 
 		if (!string.IsNullOrWhiteSpace(request.Visibility))
 			payload["visibility"] = request.Visibility;
@@ -78,6 +92,9 @@ internal class CodecksUpdateCardOperation(SemaphoreSlim rateLimiter, ref DateTim
 
 		if (request.MasterTags is not null)
 			payload["masterTags"] = request.MasterTags;
+
+		if (request.IsDoc.HasValue)
+			payload["isDoc"] = request.IsDoc.Value;
 
 		return payload;
 	}
@@ -104,6 +121,19 @@ internal class CodecksUpdateCardOperation(SemaphoreSlim rateLimiter, ref DateTim
 	{
 		var errors = new List<string>();
 		var warnings = new List<string>();
+
+		// US 777/778: set and clear are contradictory — reject rather than silently pick one.
+		if (request.ClearSprint == true && !string.IsNullOrWhiteSpace(request.SprintId))
+			errors.Add("Pass either sprintId (to move the card to a run) or clearSprint:true (to remove it from its run), not both.");
+
+		if (request.ClearMilestone == true && !string.IsNullOrWhiteSpace(request.MilestoneId))
+			errors.Add("Pass either milestoneId (to set the milestone) or clearMilestone:true (to remove it), not both.");
+
+		if (request.ClearDueDate == true && !string.IsNullOrWhiteSpace(request.DueDate))
+			errors.Add("Pass either dueDate (to set the due date) or clearDueDate:true (to clear it), not both.");
+
+		if (request.ClearAssignee == true && !string.IsNullOrWhiteSpace(request.AssigneeId))
+			errors.Add("Pass either assigneeId (to assign the card) or clearAssignee:true (to unassign it), not both.");
 
 		// Validate priority
 		if (!string.IsNullOrWhiteSpace(request.Priority))

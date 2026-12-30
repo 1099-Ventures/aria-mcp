@@ -16,6 +16,11 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
+  <!-- US 824: solution-wide target framework. Projects no longer set their own. -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+  </PropertyGroup>
+
   <PropertyGroup>
     <Authors>1099 Ventures Inc</Authors>
     <Company>1099 Ventures Inc</Company>

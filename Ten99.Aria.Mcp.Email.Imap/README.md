@@ -70,7 +70,18 @@ Requires the .NET 10 SDK; the first run fetches the package from NuGet (`--yes` 
   30 days — see divergences.)
 - `email_send` — send a **new** outbound email via SMTP (`to`/`cc`/`bcc`, `subject`, `body`, `bodyFormat`).
   Named alone so it's gated separately. Mechanism only — the caller owns whether/what to send; **off by
-  default**, an operator opts in with `Imap:Auth:AllowSend=true`.
+  default**, an operator opts in with `Imap:Auth:AllowSend=true`. Attach files two ways (combinable):
+  `attachmentPaths` (comma/semicolon-separated local file paths, read from disk — the inverse of
+  `email_read_attachment`'s `saveToDirectory`) and `inlineAttachments` (a JSON array
+  `[{name, contentType?, contentBase64}]` for in-context bytes). Total attachment bytes are capped by
+  `Imap:Auth:MaxOutboundAttachmentBytes` (default 30 MB) and rejected over it before sending.
+- `email_send_reply` — send a **threaded reply** to a message in one step, via SMTP. `messageId` (from a
+  list/body tool) + `body`; `replyAll` (default false) addresses all original recipients (sender + To + Cc,
+  minus your own mailbox) rather than the sender only. Recipients and the `Re:` subject are derived from the
+  original; the reply sets `In-Reply-To`/`References`, quotes the original, and appends a copy to the Sent
+  folder when one is resolvable. Same `AllowSend` gate and the same `attachmentPaths`/`inlineAttachments` +
+  cap behaviour as `email_send`. (Unlike O365 there is no server-side draft step — composition and send are
+  one call.)
 
 Write tools are **batched**: `messageIds` is comma-separated and the result is a per-item
 `{success, error}` envelope (`{count, succeeded, failed, results}`), so a partial failure reports which
@@ -84,14 +95,15 @@ UIDVALIDITY, and UIDs change on move. The stable RFC5322 Message-ID is surfaced 
 ## Tool naming & grouped permissions
 Tools are class-segmented so a client can grant by group (Claude Code globs after `mcp__<server>__`):
 - **`email_read_*`** — reads (no side effects) · **`email_edit_*`** — mutations · **`email_delete`** —
-  destructive (soft-delete only), named alone · **`email_send`** — outbound send, named alone (off by
-  default; enable via `Imap:Auth:AllowSend=true`) · `email_health` — diagnostic.
+  destructive (soft-delete only), named alone · **`email_send*`** — outbound send (`email_send`,
+  `email_send_reply`), gated as a group (off by default; enable via `Imap:Auth:AllowSend=true`) ·
+  `email_health` — diagnostic.
 
 ```
 allow  mcp__email-imap__email_read_*     # all reads
 allow  mcp__email-imap__email_edit_*     # all safe writes
 ask    mcp__email-imap__email_delete     # gate the destructive one
-ask    mcp__email-imap__email_send       # gate outbound send
+ask    mcp__email-imap__email_send*      # gate outbound send (send, reply)
 ```
 
 ## Vocabulary-agnostic

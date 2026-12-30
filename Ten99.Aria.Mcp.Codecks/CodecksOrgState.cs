@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using Ten99.Aria.Mcp.Codecks.Models;
 
 namespace Ten99.Aria.Mcp.Codecks;
@@ -34,6 +35,21 @@ internal static class CodecksOrgState
 
 		CodecksOrg org = config.Orgs.FirstOrDefault(o => o.Key == key) ?? config.Orgs[0];
 		return (org.Account, org.Token);
+	}
+
+	/// <summary>
+	/// Resolves the active workspace slug (the Codecks account slug / X-Account value) from an
+	/// <see cref="IConfiguration"/>, mirroring the precedence in <c>ConfigureHttpHeaders</c>: the active
+	/// org's <c>Account</c> first, then the legacy <c>--account</c> / <c>Codecks:Account</c> single-org
+	/// args. Returns null when no slug is configured (e.g. a bare <c>--token</c> setup) — callers then omit
+	/// the board link rather than fabricating one. Used to build <c>/vision/N</c> URLs.
+	/// </summary>
+	public static string? ResolveAccountSlug(IConfiguration config)
+	{
+		CodecksConfiguration codecks = config.GetSection("Codecks").Get<CodecksConfiguration>() ?? new CodecksConfiguration();
+		string? slug = Resolve(codecks)?.Account;
+		slug ??= config["account"] ?? config["Codecks:Account"];
+		return string.IsNullOrWhiteSpace(slug) ? null : slug;
 	}
 
 	/// <summary>Switches the active org. Returns false when the key is not a configured org.</summary>

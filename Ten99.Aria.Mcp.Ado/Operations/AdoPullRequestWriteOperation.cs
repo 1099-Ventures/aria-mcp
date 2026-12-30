@@ -1,7 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using ModelContextProtocol.Protocol;
 using System.Text.Json;
-using Ten99.Aria.Mcp.Ado.Models;
+using Ten99.Aria.Integration.Ado;
 
 namespace Ten99.Aria.Mcp.Ado.Operations;
 
@@ -28,7 +28,7 @@ internal sealed class AdoPullRequestWriteOperation : AdoOperationBase
 	public async Task<CallToolResult> Execute(
 		IConfiguration config, HttpClient httpClient, string action,
 		string? repositoryId, int? pullRequestId, string? project,
-		string? sourceRefName, string? targetRefName, string? title, string? description, bool isDraft,
+		string? sourceRefName, string? targetRefName, string? title, string? description, bool? isDraft,
 		string? workItems, bool? autoComplete, string? mergeStrategy, bool deleteSourceBranch, bool transitionWorkItems,
 		string? status, string[]? reviewerIds, string? reviewerAction, string? vote)
 	{
@@ -42,11 +42,11 @@ internal sealed class AdoPullRequestWriteOperation : AdoOperationBase
 			{
 				case "create":
 					return await CreateAsync(config, httpClient, org, prBase, repositoryId, sourceRefName, targetRefName, title,
-						description, isDraft, workItems, autoComplete, mergeStrategy, deleteSourceBranch, transitionWorkItems);
+						description, isDraft ?? false, workItems, autoComplete, mergeStrategy, deleteSourceBranch, transitionWorkItems);
 
 				case "update":
 					return await UpdateAsync(config, httpClient, org, prBase, repositoryId, pullRequestId, title, description,
-						isDraft, targetRefName, status, autoComplete, mergeStrategy, deleteSourceBranch, transitionWorkItems);
+						isDraft, targetRefName, status, workItems, autoComplete, mergeStrategy, deleteSourceBranch, transitionWorkItems);
 
 				case "update_reviewers":
 					return await UpdateReviewersAsync(config, httpClient, org, prBase, repositoryId, pullRequestId, reviewerIds, reviewerAction);
@@ -99,33 +99,80 @@ internal sealed class AdoPullRequestWriteOperation : AdoOperationBase
 
 	async Task<CallToolResult> UpdateAsync(
 		IConfiguration config, HttpClient httpClient, AdoOrg org, string prBase, string? repositoryId, int? pullRequestId,
-		string? title, string? description, bool isDraft, string? targetRefName, string? status,
+		string? title, string? description, bool? isDraft, string? targetRefName, string? status, string? workItems,
 		bool? autoComplete, string? mergeStrategy, bool deleteSourceBranch, bool transitionWorkItems)
 	{
 		if (string.IsNullOrWhiteSpace(repositoryId) || pullRequestId is null)
 			return Failure("repo_pull_request_write", "repositoryId and pullRequestId are required for update.", config);
 
-		// Autocomplete on/off is its own PATCH (needs the current user's id when enabling).
-		if (autoComplete is not null)
+		// Holds the most recent PR representation — reused for the GUIDs the work-item link needs and for the ack.
+		JsonDocument? latest = null;
+		try
 		{
-			ApiResult ac = await SetAutoCompleteAsync(config, httpClient, org, $"{prBase}/{pullRequestId}", autoComplete.Value, mergeStrategy, deleteSourceBranch, transitionWorkItems);
-			if (!ac.Ok) return ApiError("repo_pull_request_write", ac, config);
+			// Autocomplete on/off is its own PATCH (needs the current user's id when enabling).
+			if (autoComplete is not null)
+			{
+				ApiResult ac = await SetAutoCompleteAsync(config, httpClient, org, $"{prBase}/{pullRequestId}", autoComplete.Value, mergeStrategy, deleteSourceBranch, transitionWorkItems);
+				if (!ac.Ok) return ApiError("repo_pull_request_write", ac, config);
+				latest = JsonDocument.Parse(ac.Body);
+			}
+
+			// Field update — only when something is actually changing. isDraft is nullable, so a work-item-only
+			// or autocomplete-only update never silently flips the draft state (the old code always sent it).
+			Dictionary<string, object?> update = [];
+			if (title is not null) update["title"] = title;
+			if (description is not null) update["description"] = description;
+			if (targetRefName is not null) update["targetRefName"] = targetRefName;
+			if (!string.IsNullOrWhiteSpace(status)) update["status"] = status.Trim().ToLowerInvariant();
+			if (isDraft is not null) update["isDraft"] = isDraft.Value;
+
+			if (update.Count > 0)
+			{
+				ApiResult upd = await SendAsync(config, httpClient, HttpMethod.Patch, $"{prBase}/{pullRequestId}", org,
+					JsonSerializer.Serialize(update, PatchOptions));
+				if (!upd.Ok) return ApiError("repo_pull_request_write", upd, config);
+				latest?.Dispose();
+				latest = JsonDocument.Parse(upd.Body);
+			}
+
+			// Work-item links. The PR update API won't take work-item refs post-create; the association is an
+			// ArtifactLink relation on the WORK ITEM pointing at the PR artifact. Resolve the project + repo
+			// GUIDs from the PR (needed for the vstfs artifact id), then add the relation per work item.
+			if (!string.IsNullOrWhiteSpace(workItems))
+			{
+				if (latest is null)
+				{
+					ApiResult got = await SendAsync(config, httpClient, HttpMethod.Get, $"{prBase}/{pullRequestId}", org);
+					if (!got.Ok) return ApiError("repo_pull_request_write", got, config);
+					latest = JsonDocument.Parse(got.Body);
+				}
+
+				if (!latest.RootElement.TryGetProperty("repository", out JsonElement repo)
+					|| !repo.TryGetProperty("id", out JsonElement repoIdEl)
+					|| !repo.TryGetProperty("project", out JsonElement projEl)
+					|| !projEl.TryGetProperty("id", out JsonElement projIdEl))
+					return Failure("repo_pull_request_write", "Could not resolve the PR's repository/project ids to link work items.", config);
+
+				string artifactUrl = $"vstfs:///Git/PullRequestId/{projIdEl.GetString()}%2F{repoIdEl.GetString()}%2F{pullRequestId}";
+
+				foreach (string wi in workItems.Split([' ', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+				{
+					string body = new JsonPatch().AddArtifactLink(artifactUrl, "Pull Request").Serialize();
+					ApiResult link = await SendAsync(config, httpClient, HttpMethod.Patch, $"_apis/wit/workitems/{Uri.EscapeDataString(wi)}", org,
+						body, contentType: "application/json-patch+json");
+					if (!link.Ok) return ApiError("repo_pull_request_write", link, config);
+				}
+			}
+
+			if (latest is null)
+				return Failure("repo_pull_request_write", "Nothing to update — supply fields, workItems, or autoComplete.", config);
+
+			return Json(RepoProjection.Ack(latest.RootElement), config);
 		}
-
-		Dictionary<string, object?> update = [];
-		if (title is not null) update["title"] = title;
-		if (description is not null) update["description"] = description;
-		if (targetRefName is not null) update["targetRefName"] = targetRefName;
-		if (!string.IsNullOrWhiteSpace(status)) update["status"] = status.Trim().ToLowerInvariant();
-		// isDraft only when explicitly toggling — callers set it via a separate path; included when true/false differs from default is ambiguous, so send when title/desc present is avoided. Keep explicit:
-		update["isDraft"] = isDraft;
-
-		ApiResult upd = await SendAsync(config, httpClient, HttpMethod.Patch, $"{prBase}/{pullRequestId}", org,
-			JsonSerializer.Serialize(update, PatchOptions));
-		if (!upd.Ok) return ApiError("repo_pull_request_write", upd, config);
-
-		using JsonDocument doc = JsonDocument.Parse(upd.Body);
-		return Json(RepoProjection.Ack(doc.RootElement), config);
+		finally
+		{
+			latest?.Dispose();
+		}
 	}
 
 	async Task<ApiResult> SetAutoCompleteAsync(

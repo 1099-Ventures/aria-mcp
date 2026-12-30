@@ -79,8 +79,19 @@ public static class AdoWorkItemTool
 		string? fieldsJson = null)
 		=> new AdoUpdateWorkItemOperation().Execute(config, httpClient, id, title, state, description, assignedTo, areaPath, iterationPath, parent, fieldsJson);
 
+	[McpServerTool(Name = "wit_add_link")]
+	[Description("Add a link between two work items — including DEPENDENCIES, which create/update cannot set (they add a parent link only). REQUIRED: id (the work item to add the link TO), targetId (the work item on the other end). OPTIONAL: linkType (default 'related') — parent|child|related|successor|predecessor|duplicate|duplicate-of, or a full rel reference name (e.g. System.LinkTypes.Related); comment (optional note stored on the link). DEPENDENCY direction: from work item id, linkType 'predecessor' means targetId must come BEFORE id (id depends on targetId); 'successor' means targetId comes AFTER id. Returns the minimal ack {id, rev, state, url}; errors on a duplicate link, a self-link, or an unknown linkType. Twin of wit_remove_link.")]
+	public static Task<CallToolResult> AddLink(
+		IConfiguration config,
+		HttpClient httpClient,
+		int id,
+		int targetId,
+		string linkType = "related",
+		string? comment = null)
+		=> new AdoAddLinkOperation().Execute(config, httpClient, id, targetId, linkType, comment);
+
 	[McpServerTool(Name = "wit_remove_link")]
-	[Description("Remove a link between two work items — the missing half of link management (create/update ADD a parent link; this REMOVES one). REQUIRED: id (the work item to remove the link FROM), targetId (the work item on the other end). OPTIONAL: linkType (default 'parent') — parent|child|related|successor|predecessor|duplicate|duplicate-of, or a full rel reference name (e.g. System.LinkTypes.Related). REPARENT recipe: wit_remove_link(child, oldParent) then wit_update_work_item(child, parent: newParent). Returns the minimal ack {id, rev, state, url}; errors when no such link exists.")]
+	[Description("Remove a link between two work items — the twin of wit_add_link. REQUIRED: id (the work item to remove the link FROM), targetId (the work item on the other end). OPTIONAL: linkType (default 'parent') — parent|child|related|successor|predecessor|duplicate|duplicate-of, or a full rel reference name (e.g. System.LinkTypes.Related). REPARENT recipe: wit_remove_link(child, oldParent) then wit_update_work_item(child, parent: newParent). Returns the minimal ack {id, rev, state, url}; errors when no such link exists.")]
 	public static Task<CallToolResult> RemoveLink(
 		IConfiguration config,
 		HttpClient httpClient,

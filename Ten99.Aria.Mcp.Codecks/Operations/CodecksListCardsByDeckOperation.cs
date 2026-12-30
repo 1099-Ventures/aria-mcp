@@ -36,6 +36,9 @@ namespace Ten99.Aria.Mcp.Codecks.Operations
 								new { creator = new string[] { "id", "name", "fullName" } },
 								new { deck = new string[] { "id", "title" } },
 								new { milestone = new string [] {"id", "name", "date" } } ,
+								// US 774: attached vision board (scalar board-UUID FK on the card + a
+								// top-level visionBoard map the base injector stamps the /vision/N url onto).
+								new { visionBoard = new string[] { "accountSeq", "state" } },
 							},
 						},
 						"count:cards"

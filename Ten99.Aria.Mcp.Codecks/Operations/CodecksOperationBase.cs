@@ -6,6 +6,7 @@ using System.Net.Http.Headers;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Ten99.Aria.Common.Secrets;
 using Ten99.Aria.Mcp.Codecks.Models;
 
@@ -190,8 +191,16 @@ internal abstract class CodecksOperationBase<TOperation>(SemaphoreSlim rateLimit
 			// Try to parse and format the response; return the raw body if it isn't JSON.
 			try
 			{
-				JsonDocument jsonDoc = JsonDocument.Parse(responseContent);
-				return JsonSerializer.Serialize(jsonDoc, responseOptions);
+				// Stamp displayId onto every card node (US 771) at the single point every op's
+				// response passes through, so card-bearing payloads carry the UI code without each
+				// op re-implementing it. (card_search rebuilds its own shape and adds displayId itself.)
+				JsonNode? node = JsonNode.Parse(responseContent);
+				CodecksCardId.InjectDisplayIds(node);
+				// US 774: stamp the /vision/N link onto every board in the response, at the same single
+				// point. Runs AFTER display-id injection so it can strip the card-style code the injector
+				// mistakenly puts on a board (a board's accountSeq is the link number, not a card code).
+				CodecksVisionBoard.InjectUrls(node, CodecksOrgState.ResolveAccountSlug(config));
+				return node?.ToJsonString(responseOptions) ?? responseContent;
 			}
 			catch
 			{
