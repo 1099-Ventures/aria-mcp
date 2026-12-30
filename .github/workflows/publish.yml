@@ -1,0 +1,114 @@
+# Build and publish the ARIA MCP packages to NuGet.org.
+#
+#   Pull requests and main:      build and pack (packages kept as a workflow artifact).
+#   Tags v<semver>:              also publish to NuGet.org, versioned from the tag (v1.0.812 -> 1.0.812).
+#   Manual (workflow_dispatch):  build and pack; publishes only when dry_run is false.
+#
+# Publishing uses NuGet trusted publishing: the workflow's OIDC token is exchanged for a
+# short-lived key at publish time, so nothing is stored. It requires the trusted-publishing
+# policy on NuGet.org for this repo + this workflow file (publish.yml) + the "nuget" environment.
+#
+# Canonical copy lives in the ARIA source (Azure DevOps) at _scripts/github/publish.yml and is
+# synced here by sync-public-mirror.sh. Edit it there, not in the mirror.
+name: publish
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['**/*.md', 'LICENSE', '.gitignore']
+  pull_request:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'LICENSE', '.gitignore']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and pack only; do not publish'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.x'
+
+      - name: Set version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME is not v followed by a semantic version."
+              exit 1
+            fi
+            echo "argument=-p:Version=$version" >> "$GITHUB_OUTPUT"
+          else
+            # Not a release: the version from Directory.Build.props, marked with the run number.
+            echo "argument=-p:VersionSuffix=ci.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build
+        run: dotnet build Ten99.Aria.Mcp.slnx -c Release ${{ steps.version.outputs.argument }} -nologo
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          # The public set: the six dnx-tool MCP servers plus the two shared libraries consumers
+          # build on. The Identity/Graph projects are bundled into the tools, not published alone.
+          projects=(
+            Ten99.Aria.Common
+            Ten99.Aria.Hosting.Mcp.Core
+            Ten99.Aria.Mcp.Ado
+            Ten99.Aria.Mcp.Codecks
+            Ten99.Aria.Mcp.LocalFiles
+            Ten99.Aria.Mcp.Email.O365
+            Ten99.Aria.Mcp.Email.Imap
+            Ten99.Aria.Mcp.Calendar.O365
+          )
+          for p in "${projects[@]}"; do
+            dotnet pack "$p/$p.csproj" -c Release --no-build ${{ steps.version.outputs.argument }} -o packages -nologo
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: packages/*.nupkg
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+    needs: build
+    runs-on: ubuntu-latest
+    environment: nuget
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: packages
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.x'
+
+      - name: NuGet login (trusted publishing)
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: 1099-Ventures
+
+      - name: Push to NuGet.org
+        run: |
+          for package in packages/*.nupkg; do
+            dotnet nuget push "$package" --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" \
+              --source https://api.nuget.org/v3/index.json --skip-duplicate
+          done
