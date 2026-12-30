@@ -52,7 +52,7 @@ public static class CodecksCardTool
 
 		var request = new CodecksSearchCardsRequest
 		{
-			AccountId = accountId,
+			AccountId = accountId ?? string.Empty,
 			ProjectId = projectId,
 			DeckId = deckId,
 			AccountSeq = accountSeq,
