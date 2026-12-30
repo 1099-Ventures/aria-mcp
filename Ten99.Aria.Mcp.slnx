@@ -5,6 +5,8 @@
   <Project Path="Ten99.Aria.Integration.Graph/Ten99.Aria.Integration.Graph.csproj" />
   <Project Path="Ten99.Aria.Integration.Graph.Email/Ten99.Aria.Integration.Graph.Email.csproj" />
   <Project Path="Ten99.Aria.Integration.Graph.Calendar/Ten99.Aria.Integration.Graph.Calendar.csproj" />
+  <Project Path="Ten99.Aria.Integration.Ado/Ten99.Aria.Integration.Ado.csproj" />
+  <Project Path="Ten99.Aria.Integration.Ado.UserAuth/Ten99.Aria.Integration.Ado.UserAuth.csproj" />
   <Project Path="Ten99.Aria.Mcp.Ado/Ten99.Aria.Mcp.Ado.csproj" />
   <Project Path="Ten99.Aria.Mcp.Codecks/Ten99.Aria.Mcp.Codecks.csproj" />
   <Project Path="Ten99.Aria.Mcp.LocalFiles/Ten99.Aria.Mcp.LocalFiles.csproj" />
