@@ -6,7 +6,8 @@
 #
 # Publishing uses NuGet trusted publishing: the workflow's OIDC token is exchanged for a
 # short-lived key at publish time, so nothing is stored. It requires the trusted-publishing
-# policy on NuGet.org for this repo + this workflow file (publish.yml) + the "nuget" environment.
+# policy on NuGet.org for this repo + this workflow file (publish.yml) + the "nuget" environment,
+# and the repository variable NUGET_USER set to the nuget.org account username.
 #
 # Canonical copy lives in the ARIA source (Azure DevOps) at _scripts/github/publish.yml and is
 # synced here by sync-public-mirror.sh. Edit it there, not in the mirror.
@@ -104,7 +105,7 @@ jobs:
         id: login
         uses: NuGet/login@v1
         with:
-          user: 1099-Ventures
+          user: ${{ vars.NUGET_USER }}
 
       - name: Push to NuGet.org
         run: |
